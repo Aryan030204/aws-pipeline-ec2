@@ -738,6 +738,17 @@ def upsert_returns_fact_from_orders(
                     r_amount = float(row[3] or 0.0)
                     r_order_created_date = row[4]
 
+                # A NULL or zero ('0000-00-00') event_date comes back as None. Stringifying it gave 'None', which
+                # looked like a stale key and made the DELETE fail with 1525 "Incorrect DATE value: 'None'",
+                # aborting the whole brand run. Such a row cannot be matched or deleted by date: leave it alone.
+                if r_event_date is None or str(r_event_date).startswith("0000"):
+                    logger.warning(
+                        f"⚠️ Ignoring returns_fact row with no valid event_date "
+                        f"(brand_index={brand_index}, order_id={r_order_id}, event_type={r_event_type}); "
+                        "clean it up in the database"
+                    )
+                    continue
+
                 r_event_date_str = (
                     r_event_date.isoformat()
                     if hasattr(r_event_date, "isoformat")
