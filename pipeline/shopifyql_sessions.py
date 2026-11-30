@@ -997,6 +997,17 @@ def update_daily_city_sessions_summary_from_shopifyql(
     return {str(r['date']) for r in results if r.get('date')}
 
 
+CITY_UPSERT_CHUNK_ROWS = 1000
+
+
+def _executemany_in_chunks(cursor, sql: str, rows: List[Tuple]) -> None:
+    """One multi-row INSERT per chunk (mysql-connector rewrites executemany of an INSERT ... ON DUPLICATE KEY UPDATE
+    that way) instead of one round trip per row. No commit here: the caller commits once, so delete + inserts stay one
+    transaction. The statement must not end with ';'."""
+    for lo in range(0, len(rows), CITY_UPSERT_CHUNK_ROWS):
+        cursor.executemany(sql, rows[lo : lo + CITY_UPSERT_CHUNK_ROWS])
+
+
 def _in_requested_range(day: str, start_dt: date, end_dt: date) -> bool:
     return start_dt.isoformat() <= str(day) <= end_dt.isoformat()
 
@@ -1049,17 +1060,17 @@ def _do_upsert_daily_city_sessions_shopify(results, cursor, connection, brand_na
         cursor.execute(
             f"DELETE FROM daily_city_sessions_summary_shopify WHERE date IN ({placeholders})", tuple(replace_dates)
         )
-    for r in results:
-        cursor.execute(
-            """
-            INSERT INTO daily_city_sessions_summary_shopify (date, city, state, sessions, atc_sessions)
-            VALUES (%s, %s, %s, %s, %s)
-            ON DUPLICATE KEY UPDATE
-                sessions = VALUES(sessions),
-                atc_sessions = VALUES(atc_sessions);
+    _executemany_in_chunks(
+        cursor,
+        """
+        INSERT INTO daily_city_sessions_summary_shopify (date, city, state, sessions, atc_sessions)
+        VALUES (%s, %s, %s, %s, %s)
+        ON DUPLICATE KEY UPDATE
+            sessions = VALUES(sessions),
+            atc_sessions = VALUES(atc_sessions)
         """,
-            (r["date"], r["city"], r["state"], r["sessions"], r["atc_sessions"]),
-        )
+        [(r["date"], r["city"], r["state"], r["sessions"], r["atc_sessions"]) for r in results],
+    )
     connection.commit()
     logger.info(
         f"✅ ShopifyQL daily city sessions updated for {brand_name} ({len(results)} rows)"
@@ -1147,17 +1158,17 @@ def _do_upsert_hourly_city_sessions_shopify(results, cursor, connection, brand_n
             f"DELETE FROM hourly_city_sessions_summary_shopify WHERE (date, hour) IN ({placeholders})",
             tuple(value for pair in replace_hours for value in pair),
         )
-    for r in results:
-        cursor.execute(
-            """
-            INSERT INTO hourly_city_sessions_summary_shopify (date, hour, city, state, sessions, atc_sessions)
-            VALUES (%s, %s, %s, %s, %s, %s)
-            ON DUPLICATE KEY UPDATE
-                sessions = VALUES(sessions),
-                atc_sessions = VALUES(atc_sessions);
+    _executemany_in_chunks(
+        cursor,
+        """
+        INSERT INTO hourly_city_sessions_summary_shopify (date, hour, city, state, sessions, atc_sessions)
+        VALUES (%s, %s, %s, %s, %s, %s)
+        ON DUPLICATE KEY UPDATE
+            sessions = VALUES(sessions),
+            atc_sessions = VALUES(atc_sessions)
         """,
-            (r["date"], r["hour"], r["city"], r["state"], r["sessions"], r["atc_sessions"]),
-        )
+        [(r["date"], r["hour"], r["city"], r["state"], r["sessions"], r["atc_sessions"]) for r in results],
+    )
     connection.commit()
     logger.info(
         f"✅ ShopifyQL hourly city sessions updated for {brand_name} ({len(results)} rows)"

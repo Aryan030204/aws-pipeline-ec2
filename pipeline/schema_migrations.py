@@ -209,6 +209,15 @@ def ensure_overall_summary_event_columns(brand_index: int) -> None:
     )
 
 
+def ensure_citywise_gross_revenue_column(brand_index: int) -> None:
+    """gross_revenue (line price x quantity, before discounts) on the two city summaries. An ADD COLUMN with no key
+    change (instant on MySQL 8), so it is applied automatically; existing rows read 0 until their dates are rebuilt."""
+    for table in ("daily_citywise_summary", "hourly_citywise_summary"):
+        _ensure_columns(
+            brand_index, table, {"gross_revenue": "DECIMAL(12,2) NOT NULL DEFAULT 0 AFTER total_revenue"}
+        )
+
+
 def ensure_hour_wise_ppcod_column(brand_index: int) -> None:
     """
     Ensure number_of_ppcod_orders exists in hour_wise_sales. PPCOD
@@ -364,6 +373,7 @@ def _run_brand_preflight_schema_migrations(brand_index: int) -> None:
     ensure_utm_names_column(brand_index, "overall_utm_summary")
     ensure_payment_unmapped_columns(brand_index)
     ensure_payment_mode_unmapped_enum(brand_index)
+    ensure_citywise_gross_revenue_column(brand_index)
     logger.info(f"✅ Preflight schema migrations complete for {brand_name}")
 
 
@@ -638,6 +648,7 @@ def _create_summary_tables(cursor, connection):
                 state VARCHAR(100) NOT NULL DEFAULT 'Unknown',
                 total_orders INT DEFAULT 0,
                 total_revenue DECIMAL(12,2) DEFAULT 0,
+                gross_revenue DECIMAL(12,2) NOT NULL DEFAULT 0,
                 cod_orders INT DEFAULT 0,
                 prepaid_orders INT DEFAULT 0,
                 partially_paid_orders INT DEFAULT 0,
@@ -657,6 +668,7 @@ def _create_summary_tables(cursor, connection):
                 state VARCHAR(100) NOT NULL DEFAULT 'Unknown',
                 total_orders INT DEFAULT 0,
                 total_revenue DECIMAL(12,2) DEFAULT 0,
+                gross_revenue DECIMAL(12,2) NOT NULL DEFAULT 0,
                 cod_orders INT DEFAULT 0,
                 prepaid_orders INT DEFAULT 0,
                 partially_paid_orders INT DEFAULT 0,

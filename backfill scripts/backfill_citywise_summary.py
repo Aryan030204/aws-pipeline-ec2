@@ -5,12 +5,14 @@ Usage:
     python "backfill scripts/backfill_citywise_summary.py" --start-date 2026-06-01 --end-date 2026-06-07
     python "backfill scripts/backfill_citywise_summary.py" --start-date 2026-06-01 --end-date 2026-06-07 --brand-index 0
     python "backfill scripts/backfill_citywise_summary.py"
+    python "backfill scripts/backfill_citywise_summary.py" --summaries-only --start-date .. --end-date ..
 """
 
 import argparse
 import logging
 import os
 import sys
+import time
 import traceback
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -38,9 +40,13 @@ try:
         update_hourly_city_sessions_summary_from_shopifyql,
         update_hourly_citywise_summary_incremental,
     )
+    from pipeline.schema_migrations import ensure_citywise_gross_revenue_column
 except ImportError:
     logger.error("Could not import from aws_background.py. Run this script in the repo root.")
     sys.exit(1)
+
+
+REBUILD_BLOCK_DAYS = 7
 
 
 def _parse_date(raw: str):
@@ -63,7 +69,7 @@ def _date_range_iso_set(start_date, end_date):
     return values
 
 
-def run_backfill(start_date, end_date, target_brand_indices=None):
+def run_backfill(start_date, end_date, target_brand_indices=None, summaries_only=False):
     initialize_brand_configs()
     if not active_brand_indices:
         logger.warning("No active brands found based on current configuration.")
@@ -87,65 +93,53 @@ def run_backfill(start_date, end_date, target_brand_indices=None):
         api_version = os.environ.get(f"API_VERSION_{brand_index}", "2024-04")
         access_token = os.environ.get(f"ACCESS_TOKEN_{brand_index}")
 
-        if not shop_name or not access_token:
+        if not summaries_only and (not shop_name or not access_token):
             logger.warning(f"[{brand_name}] Missing Shopify credentials. Skipping.")
             continue
 
         try:
             with get_db_cursor(brand_index) as (cursor, connection):
                 ensure_summary_tables(cursor, connection)
+                ensure_citywise_gross_revenue_column(brand_index)  # this script does not run the preflight
                 brand_tz = get_brand_timezone(brand_index)
 
-                # One day per ShopifyQL query: a multi-day city/state query is cut off at 10,000 rows.
-                daily_dates, hourly_dates = set(), set()
-                for day in sorted(date.fromisoformat(d) for d in target_dates):
-                    daily_dates |= update_daily_city_sessions_summary_from_shopifyql(
-                        brand_index=brand_index,
-                        brand_name=brand_name,
-                        shop_name=shop_name,
-                        api_version=api_version,
-                        access_token=access_token,
-                        tz=brand_tz,
-                        cursor=cursor,
-                        connection=connection,
-                        start_date=day,
-                        end_date=day,
+                # Work in blocks of REBUILD_BLOCK_DAYS: fetch each day (one ShopifyQL query per day - a multi-day
+                # city/state query is cut off at 10,000 rows), then rebuild the summaries for that block. Every block is
+                # committed, so an interrupted run can be restarted from the first unfinished block.
+                days = sorted(date.fromisoformat(d) for d in target_dates)
+                for lo in range(0, len(days), REBUILD_BLOCK_DAYS):
+                    block = days[lo : lo + REBUILD_BLOCK_DAYS]
+                    fetched = set()
+                    for day in ([] if summaries_only else block):
+                        started = time.monotonic()
+                        for update in (
+                            update_daily_city_sessions_summary_from_shopifyql,
+                            update_hourly_city_sessions_summary_from_shopifyql,
+                        ):
+                            fetched |= update(
+                                brand_index=brand_index,
+                                brand_name=brand_name,
+                                shop_name=shop_name,
+                                api_version=api_version,
+                                access_token=access_token,
+                                tz=brand_tz,
+                                cursor=cursor,
+                                connection=connection,
+                                start_date=day,
+                                end_date=day,
+                            )
+                        logger.info(f"[{brand_name}] sessions for {day} done in {time.monotonic() - started:.1f}s")
+
+                    started = time.monotonic()
+                    rebuild_dates = {d.isoformat() for d in block} | fetched
+                    update_daily_citywise_summary_incremental(cursor, connection, brand_name, rebuild_dates)
+                    update_hourly_citywise_summary_incremental(cursor, connection, brand_name, rebuild_dates)
+                    logger.info(
+                        f"[{brand_name}] rebuilt summaries for {block[0]}..{block[-1]} in "
+                        f"{time.monotonic() - started:.1f}s ({min(lo + REBUILD_BLOCK_DAYS, len(days))}/{len(days)} days)"
                     )
 
-                    hourly_dates |= update_hourly_city_sessions_summary_from_shopifyql(
-                        brand_index=brand_index,
-                        brand_name=brand_name,
-                        shop_name=shop_name,
-                        api_version=api_version,
-                        access_token=access_token,
-                        tz=brand_tz,
-                        cursor=cursor,
-                        connection=connection,
-                        start_date=day,
-                        end_date=day,
-                    )
-
-                rebuild_dates = target_dates | daily_dates | hourly_dates
-                if not rebuild_dates:
-                    logger.info(f"[{brand_name}] No citywise dates returned for requested window.")
-                    continue
-
-                update_daily_citywise_summary_incremental(
-                    cursor,
-                    connection,
-                    brand_name,
-                    rebuild_dates,
-                )
-                update_hourly_citywise_summary_incremental(
-                    cursor,
-                    connection,
-                    brand_name,
-                    rebuild_dates,
-                )
-
-                logger.info(
-                    f"[{brand_name}] Backfilled citywise summaries for {len(rebuild_dates)} date(s)"
-                )
+                logger.info(f"[{brand_name}] Backfilled citywise summaries for {len(days)} date(s)")
                 processed_count += 1
         except Exception as exc:
             logger.error(f"[{brand_name}] Failed to backfill citywise summaries: {exc}")
@@ -161,6 +155,10 @@ def main():
     parser.add_argument("--start-date", help="Start date in YYYY-MM-DD format")
     parser.add_argument("--end-date", help="End date in YYYY-MM-DD format")
     parser.add_argument("--brand-index", type=int, help="Optional brand index")
+    parser.add_argument(
+        "--summaries-only", action="store_true",
+        help="Rebuild the citywise summaries from the database only (no ShopifyQL session fetch)",
+    )
     args = parser.parse_args()
 
     backfill_mode = os.getenv("BACKFILL_MODE", "false").strip().lower() == "true"
@@ -195,7 +193,8 @@ def main():
     if start_date > end_date:
         raise ValueError("--start-date cannot be after --end-date")
 
-    run_backfill(start_date, end_date, target_brand_indices=target_brand_indices)
+    run_backfill(start_date, end_date, target_brand_indices=target_brand_indices,
+                 summaries_only=args.summaries_only)
 
 
 if __name__ == "__main__":

@@ -20,10 +20,19 @@ STATE_COLUMNS = [{"Field": c} for c in ("date", "city", "state", "sessions")]
 class Cursor:
     def __init__(self, columns=STATE_COLUMNS):
         self.columns, self.calls, self.events = columns, [], []
+        self.batches = []
 
     def execute(self, sql, params=None):
         text = " ".join(sql.split())
         self.calls.append((text, tuple(params or ())))
+        self.events.append(text.split()[0])
+
+    def executemany(self, sql, rows):
+        text = " ".join(sql.split())
+        assert not text.endswith(";"), "a trailing ';' would stop the connector batching the insert"
+        self.batches.append(list(rows))
+        for params in rows:
+            self.calls.append((text, tuple(params)))
         self.events.append(text.split()[0])
 
     def fetchall(self):
@@ -118,6 +127,13 @@ class ReplaceTests(Base):
         self.assertEqual(cursor.sql("DELETE")[0][1], ("2026-11-30",))
         self.assertEqual(cursor.sql("INSERT")[0][1], ("2026-11-30", "pune", "maharashtra", 4, 1))
         self.assertEqual(cursor.events[cursor.events.index("DELETE"):], ["DELETE", "INSERT", "COMMIT"])
+
+    def test_rows_are_inserted_in_batches_not_one_by_one_and_committed_once(self):
+        many = [dict(DAILY[0], city=f"c{i}") for i in range(2500)]
+        cursor = Cursor()
+        ql._do_upsert_daily_city_sessions_shopify(many, cursor, Conn(cursor), "B", ["2026-11-30"])
+        self.assertEqual([len(b) for b in cursor.batches], [1000, 1000, 500])
+        self.assertEqual(cursor.events.count("COMMIT"), 1)
 
     def test_hourly_replaces_only_the_hours_in_the_response(self):
         cursor = Cursor()

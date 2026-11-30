@@ -261,6 +261,16 @@ python "backfill scripts/backfill_citywise_summary.py" --start-date 2026-11-01 -
 
 The old `backfill scripts/aws_data_update.py` copy was not updated; do not use it to write city-wise data.
 
+**`gross_revenue`** (both city summaries) = line price x quantity, before discounts and without shipping - the same definition as `gross_summary.overall_sale`. `total_revenue` is unchanged (order totals). The column is added automatically at startup. Cancelled and refunded orders are included in both.
+
+**Multi-item orders and `Unknown`:** only an order's first line row in `shopify_orders` stores the address, so the rebuild used to count every multi-item order under city `Unknown` as well. It now takes one row per order first, so `Unknown` order counts are lower and city totals add up to the number of orders.
+
+Rows rebuilt before this change show `gross_revenue = 0` and the old `Unknown` counts. To correct past dates from the database alone (no Shopify calls):
+
+```bash
+python "backfill scripts/backfill_citywise_summary.py" --summaries-only --start-date 2026-11-01 --end-date 2026-11-30 --brand-index 3
+```
+
 ## Testing
 
 ```bash

@@ -852,22 +852,37 @@ def update_daily_citywise_summary_incremental(
 
         sql = f"""
         INSERT INTO daily_citywise_summary_stage (
-            date, city, state, total_orders, total_revenue, cod_orders, prepaid_orders, partially_paid_orders,
+            date, city, state, total_orders, total_revenue, gross_revenue, cod_orders, prepaid_orders, partially_paid_orders,
             unmapped_orders, sessions, atc_sessions
         )
-        WITH OrderAgg AS (
+        WITH OrderLines AS (
+            -- one row per order: only an order's FIRST line row stores the address and total_price, so
+            -- grouping raw rows also counted every multi-item order under city/state 'Unknown'
+            SELECT
+                created_date,
+                order_id,
+                MAX(NULLIF(TRIM(shipping_city), '')) AS shipping_city,
+                MAX(NULLIF(TRIM(shipping_province), '')) AS shipping_province,
+                MAX(payment_gateway_names) AS payment_gateway_names,
+                SUM(COALESCE(total_price, 0)) AS total_price,
+                SUM(COALESCE(line_item_quantity, 0) * COALESCE(line_item_price, 0)) AS gross_revenue
+            FROM shopify_orders
+            WHERE created_date IN ({placeholders})
+            GROUP BY created_date, order_id
+        ),
+        OrderAgg AS (
             SELECT
                 STR_TO_DATE(created_date, '%Y-%m-%d') AS date,
                 {city_expr} AS city,
                 {state_expr} AS state,
                 COUNT(DISTINCT order_id) AS total_orders,
                 SUM(COALESCE(total_price, 0)) AS total_revenue,
+                SUM(gross_revenue) AS gross_revenue,
                 {count_distinct_orders(pm['cod'])} AS cod_orders,
                 {count_distinct_orders(pm['prepaid'])} AS prepaid_orders,
                 {count_distinct_orders(pm['ppcod'])} AS partially_paid_orders,
                 {count_distinct_orders(pm['unmapped'])} AS unmapped_orders
-            FROM shopify_orders
-            WHERE created_date IN ({placeholders})
+            FROM OrderLines
             GROUP BY created_date, city, state
         ),
         SessionAgg AS (
@@ -892,6 +907,7 @@ def update_daily_citywise_summary_incremental(
             ak.state,
             COALESCE(oa.total_orders, 0) AS total_orders,
             COALESCE(oa.total_revenue, 0) AS total_revenue,
+            COALESCE(oa.gross_revenue, 0) AS gross_revenue,
             COALESCE(oa.cod_orders, 0) AS cod_orders,
             COALESCE(oa.prepaid_orders, 0) AS prepaid_orders,
             COALESCE(oa.partially_paid_orders, 0) AS partially_paid_orders,
@@ -939,24 +955,40 @@ def update_hourly_citywise_summary_incremental(
 
         sql = f"""
         INSERT INTO hourly_citywise_summary_stage (
-            date, hour, city, state, total_orders, total_revenue, cod_orders, prepaid_orders, partially_paid_orders,
+            date, hour, city, state, total_orders, total_revenue, gross_revenue, cod_orders, prepaid_orders, partially_paid_orders,
             unmapped_orders, sessions, atc_sessions
         )
-        WITH OrderAgg AS (
+        WITH OrderLines AS (
+            -- one row per order: only an order's FIRST line row stores the address and total_price, so
+            -- grouping raw rows also counted every multi-item order under city/state 'Unknown'
+            SELECT
+                created_date,
+                HOUR(created_time) AS hour,
+                order_id,
+                MAX(NULLIF(TRIM(shipping_city), '')) AS shipping_city,
+                MAX(NULLIF(TRIM(shipping_province), '')) AS shipping_province,
+                MAX(payment_gateway_names) AS payment_gateway_names,
+                SUM(COALESCE(total_price, 0)) AS total_price,
+                SUM(COALESCE(line_item_quantity, 0) * COALESCE(line_item_price, 0)) AS gross_revenue
+            FROM shopify_orders
+            WHERE created_date IN ({placeholders})
+              AND created_time IS NOT NULL
+            GROUP BY created_date, HOUR(created_time), order_id
+        ),
+        OrderAgg AS (
             SELECT
                 STR_TO_DATE(created_date, '%Y-%m-%d') AS date,
-                HOUR(created_time) AS hour,
+                hour,
                 {city_expr} AS city,
                 {state_expr} AS state,
                 COUNT(DISTINCT order_id) AS total_orders,
                 SUM(COALESCE(total_price, 0)) AS total_revenue,
+                SUM(gross_revenue) AS gross_revenue,
                 {count_distinct_orders(pm['cod'])} AS cod_orders,
                 {count_distinct_orders(pm['prepaid'])} AS prepaid_orders,
                 {count_distinct_orders(pm['ppcod'])} AS partially_paid_orders,
                 {count_distinct_orders(pm['unmapped'])} AS unmapped_orders
-            FROM shopify_orders
-            WHERE created_date IN ({placeholders})
-              AND created_time IS NOT NULL
+            FROM OrderLines
             GROUP BY created_date, hour, city, state
         ),
         SessionAgg AS (
@@ -983,6 +1015,7 @@ def update_hourly_citywise_summary_incremental(
             ak.state,
             COALESCE(oa.total_orders, 0) AS total_orders,
             COALESCE(oa.total_revenue, 0) AS total_revenue,
+            COALESCE(oa.gross_revenue, 0) AS gross_revenue,
             COALESCE(oa.cod_orders, 0) AS cod_orders,
             COALESCE(oa.prepaid_orders, 0) AS prepaid_orders,
             COALESCE(oa.partially_paid_orders, 0) AS partially_paid_orders,
