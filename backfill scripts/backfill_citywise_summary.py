@@ -12,7 +12,7 @@ import logging
 import os
 import sys
 import traceback
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -96,31 +96,34 @@ def run_backfill(start_date, end_date, target_brand_indices=None):
                 ensure_summary_tables(cursor, connection)
                 brand_tz = get_brand_timezone(brand_index)
 
-                daily_dates = update_daily_city_sessions_summary_from_shopifyql(
-                    brand_index=brand_index,
-                    brand_name=brand_name,
-                    shop_name=shop_name,
-                    api_version=api_version,
-                    access_token=access_token,
-                    tz=brand_tz,
-                    cursor=cursor,
-                    connection=connection,
-                    start_date=start_date,
-                    end_date=end_date,
-                )
+                # One day per ShopifyQL query: a multi-day city/state query is cut off at 10,000 rows.
+                daily_dates, hourly_dates = set(), set()
+                for day in sorted(date.fromisoformat(d) for d in target_dates):
+                    daily_dates |= update_daily_city_sessions_summary_from_shopifyql(
+                        brand_index=brand_index,
+                        brand_name=brand_name,
+                        shop_name=shop_name,
+                        api_version=api_version,
+                        access_token=access_token,
+                        tz=brand_tz,
+                        cursor=cursor,
+                        connection=connection,
+                        start_date=day,
+                        end_date=day,
+                    )
 
-                hourly_dates = update_hourly_city_sessions_summary_from_shopifyql(
-                    brand_index=brand_index,
-                    brand_name=brand_name,
-                    shop_name=shop_name,
-                    api_version=api_version,
-                    access_token=access_token,
-                    tz=brand_tz,
-                    cursor=cursor,
-                    connection=connection,
-                    start_date=start_date,
-                    end_date=end_date,
-                )
+                    hourly_dates |= update_hourly_city_sessions_summary_from_shopifyql(
+                        brand_index=brand_index,
+                        brand_name=brand_name,
+                        shop_name=shop_name,
+                        api_version=api_version,
+                        access_token=access_token,
+                        tz=brand_tz,
+                        cursor=cursor,
+                        connection=connection,
+                        start_date=day,
+                        end_date=day,
+                    )
 
                 rebuild_dates = target_dates | daily_dates | hourly_dates
                 if not rebuild_dates:

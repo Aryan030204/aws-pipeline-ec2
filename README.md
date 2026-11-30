@@ -242,6 +242,25 @@ The data purge is no longer part of this repo: it is its own pipeline in the sib
 (archive old rows to S3, verify, optionally delete; runs on the 1st and 16th). See that project's README and `.env.example`.
 Nothing in this pipeline reads the `DATA_PURGE_*` / `PURGE_*` variables any more.
 
+## State in the city-wise tables
+
+`daily_city_sessions_summary_shopify`, `hourly_city_sessions_summary_shopify`, `daily_citywise_summary` and `hourly_citywise_summary` have a `state` column, and it is **part of the primary key**: one row per date (and hour), city **and state**, because the same city name exists in several states.
+
+- **Readers must aggregate** if they want city totals: `SELECT date, city, SUM(total_orders), ... GROUP BY date, city`.
+- Orders take the state from the shipping address (`shipping_province`); sessions from ShopifyQL `session_region` (IP location). The two can legitimately differ. Values are lowercase, `Unknown` when blank.
+- If one source spells a state differently, orders and sessions land in separate rows. Add the mapping to `STATE_ALIASES` in `pipeline/region.py` and rebuild the affected dates.
+- Each sync now **replaces** the city session rows for the dates (hourly: the hours) it fetched, so older rows are not counted twice. A response that hits the 10,000-row query limit is only upserted, with a warning.
+
+**Rollout order:** run `migrations/010_add_state_to_city_tables.sql` on every brand database (off-peak; it rebuilds the tables), **then** deploy. On a database without it the pipeline writes no city-wise data and logs an error naming the migration.
+
+**History:** rows from before the deploy have `state = 'Unknown'`. To fill them, per brand and in short ranges (it fetches one day at a time):
+
+```bash
+python "backfill scripts/backfill_citywise_summary.py" --start-date 2026-11-01 --end-date 2026-11-07 --brand-index 3
+```
+
+The old `backfill scripts/aws_data_update.py` copy was not updated; do not use it to write city-wise data.
+
 ## Testing
 
 ```bash

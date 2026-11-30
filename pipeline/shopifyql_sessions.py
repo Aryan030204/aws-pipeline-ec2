@@ -19,6 +19,8 @@ from urllib3.util.retry import Retry
 
 from pipeline.state import IST, logger
 from pipeline.db import get_db_cursor, timed
+from pipeline.region import normalize_state_name
+from pipeline.schema_migrations import city_tables_have_state
 
 # aws_background still owns is_backfill_active_for/get_backfill_window_for_brand
 # (backfill-window config, used across many categories) and _normalize_city_name
@@ -467,12 +469,16 @@ def fetch_shopify_hourly_sessions_via_shopifyql(
             pass
 
 
+CITY_QUERY_ROW_LIMIT = 10000  # the LIMIT of both city queries; a response this long may be cut off
+
+
 def fetch_shopify_daily_city_sessions_via_shopifyql(
     shop_name: str,
     api_version: str,
     access_token: str,
     start_date: str = None,
     end_date: str = None,
+    status: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Fetch daily city sessions from ShopifyQL."""
     if not shop_name or not access_token:
@@ -491,10 +497,10 @@ def fetch_shopify_daily_city_sessions_via_shopifyql(
 
     shopify_ql = f"""
     FROM sessions
-      SHOW sessions, sessions_with_cart_additions, day, session_city
+      SHOW sessions, sessions_with_cart_additions, day, session_city, session_region
       WHERE session_country IS NOT NULL
         AND human_or_bot_session IN ('human', 'bot')
-      GROUP BY day, session_city
+      GROUP BY day, session_city, session_region
       {date_clause}
       ORDER BY day ASC, sessions DESC
       LIMIT 10000
@@ -568,21 +574,25 @@ def fetch_shopify_daily_city_sessions_via_shopifyql(
             return []
 
         rows = _format_shopifyql_table(table_data)
+        if status is not None:
+            status["truncated"] = len(rows) >= CITY_QUERY_ROW_LIMIT
         if not rows:
             return []
 
-        aggregated: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        aggregated: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
         for row in rows:
             d_val = row.get("day")
             if not d_val:
                 continue
 
             city = aws_background._normalize_city_name(row.get("session_city"))
-            key = (str(d_val), city)
+            state = normalize_state_name(row.get("session_region"))
+            key = (str(d_val), city, state)
             if key not in aggregated:
                 aggregated[key] = {
                     "date": str(d_val),
                     "city": city,
+                    "state": state,
                     "sessions": 0,
                     "atc_sessions": 0,
                 }
@@ -614,6 +624,7 @@ def fetch_shopify_hourly_city_sessions_via_shopifyql(
     tz: ZoneInfo = IST,
     start_date: str = None,
     end_date: str = None,
+    status: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Fetch hourly city sessions from ShopifyQL."""
     if not shop_name or not access_token:
@@ -632,10 +643,10 @@ def fetch_shopify_hourly_city_sessions_via_shopifyql(
 
     shopify_ql = f"""
     FROM sessions
-      SHOW sessions, sessions_with_cart_additions, hour, day, session_city
+      SHOW sessions, sessions_with_cart_additions, hour, day, session_city, session_region
       WHERE session_country IS NOT NULL
         AND human_or_bot_session IN ('human', 'bot')
-      GROUP BY day, hour, session_city
+      GROUP BY day, hour, session_city, session_region
       {date_clause}
       ORDER BY day ASC, hour ASC, sessions DESC
       LIMIT 10000
@@ -709,10 +720,12 @@ def fetch_shopify_hourly_city_sessions_via_shopifyql(
             return []
 
         rows = _format_shopifyql_table(table_data)
+        if status is not None:
+            status["truncated"] = len(rows) >= CITY_QUERY_ROW_LIMIT
         if not rows:
             return []
 
-        aggregated: Dict[Tuple[str, int, str], Dict[str, Any]] = {}
+        aggregated: Dict[Tuple[str, int, str, str], Dict[str, Any]] = {}
         for row in rows:
             h_val = row.get("hour")
             if h_val is None:
@@ -731,12 +744,14 @@ def fetch_shopify_hourly_city_sessions_via_shopifyql(
             except Exception:
                 continue
 
-            key = (d_dt, h_int, city)
+            state = normalize_state_name(row.get("session_region"))
+            key = (d_dt, h_int, city, state)
             if key not in aggregated:
                 aggregated[key] = {
                     "date": d_dt,
                     "hour": h_int,
                     "city": city,
+                    "state": state,
                     "sessions": 0,
                     "atc_sessions": 0,
                 }
@@ -949,23 +964,30 @@ def update_daily_city_sessions_summary_from_shopifyql(
             start_dt = backfill_start_dt.date()
             end_dt = backfill_end_dt.date()
 
+    status: Dict[str, Any] = {}
     results = fetch_shopify_daily_city_sessions_via_shopifyql(
         shop_name=shop_name,
         api_version=api_version,
         access_token=access_token,
         start_date=start_dt.isoformat(),
         end_date=end_dt.isoformat(),
+        status=status,
     )
 
     if not results:
         return set()
 
+    replace = _replaceable_dates(results, start_dt, end_dt, status, brand_name)
+
     if cursor is not None:
-        _do_upsert_daily_city_sessions_shopify(results, cursor, connection, brand_name)
+        written = _do_upsert_daily_city_sessions_shopify(results, cursor, connection, brand_name, replace)
+        if not written:
+            return set()
     else:
         try:
             with get_db_cursor(brand_index) as (c, conn):
-                _do_upsert_daily_city_sessions_shopify(results, c, conn, brand_name)
+                if not _do_upsert_daily_city_sessions_shopify(results, c, conn, brand_name, replace):
+                    return set()
         except Exception as e:
             logger.error(
                 f"❌ Error updating daily city sessions summary for {brand_name}: {e}"
@@ -975,33 +997,74 @@ def update_daily_city_sessions_summary_from_shopifyql(
     return {str(r['date']) for r in results if r.get('date')}
 
 
-def _do_upsert_daily_city_sessions_shopify(results, cursor, connection, brand_name):
+def _in_requested_range(day: str, start_dt: date, end_dt: date) -> bool:
+    return start_dt.isoformat() <= str(day) <= end_dt.isoformat()
+
+
+def _warn_truncated(brand_name: str, kind: str) -> None:
+    logger.warning(
+        f"⚠️ [{brand_name}] {kind} city sessions response hit the {CITY_QUERY_ROW_LIMIT}-row limit; "
+        "existing rows are NOT replaced this time (upsert only). Fetch a shorter range."
+    )
+
+
+def _replaceable_dates(results, start_dt, end_dt, status, brand_name) -> List[str]:
+    """Dates whose existing daily rows may be replaced by this response: those it contains, inside the requested
+    range. None of them when the response may be truncated."""
+    if status.get("truncated"):
+        _warn_truncated(brand_name, "daily")
+        return []
+    return sorted({str(r["date"]) for r in results if _in_requested_range(r["date"], start_dt, end_dt)})
+
+
+def _replaceable_hours(results, start_dt, end_dt, status, brand_name) -> List[Tuple[str, int]]:
+    """(date, hour) pairs that may be replaced. Hour by hour, so a timezone difference at a day edge can never wipe a
+    whole day that was only partly in the response."""
+    if status.get("truncated"):
+        _warn_truncated(brand_name, "hourly")
+        return []
+    return sorted({(str(r["date"]), int(r["hour"])) for r in results if _in_requested_range(r["date"], start_dt, end_dt)})
+
+
+def _do_upsert_daily_city_sessions_shopify(results, cursor, connection, brand_name, replace_dates=()) -> bool:
+    """Replace the rows of `replace_dates` and upsert `results`, in one transaction. With state in the key a plain
+    upsert would leave rows written before (state 'Unknown', or a state a city no longer reports) beside the new ones
+    and double count them. Returns False (nothing written) when the table lacks `state`."""
     cursor.execute(
         """
         CREATE TABLE IF NOT EXISTS daily_city_sessions_summary_shopify (
             date DATE NOT NULL,
             city VARCHAR(100) NOT NULL,
+            state VARCHAR(100) NOT NULL DEFAULT 'Unknown',
             sessions INT DEFAULT 0,
             atc_sessions INT DEFAULT 0,
-            PRIMARY KEY (date, city)
+            PRIMARY KEY (date, city, state)
         );
     """
     )
+    if not city_tables_have_state(cursor, brand_name, "daily_city_sessions_summary_shopify"):
+        return False
+    if replace_dates:
+        placeholders = ",".join(["%s"] * len(replace_dates))
+        cursor.execute(
+            f"DELETE FROM daily_city_sessions_summary_shopify WHERE date IN ({placeholders})", tuple(replace_dates)
+        )
     for r in results:
         cursor.execute(
             """
-            INSERT INTO daily_city_sessions_summary_shopify (date, city, sessions, atc_sessions)
-            VALUES (%s, %s, %s, %s)
+            INSERT INTO daily_city_sessions_summary_shopify (date, city, state, sessions, atc_sessions)
+            VALUES (%s, %s, %s, %s, %s)
             ON DUPLICATE KEY UPDATE
                 sessions = VALUES(sessions),
                 atc_sessions = VALUES(atc_sessions);
         """,
-            (r["date"], r["city"], r["sessions"], r["atc_sessions"]),
+            (r["date"], r["city"], r["state"], r["sessions"], r["atc_sessions"]),
         )
     connection.commit()
     logger.info(
         f"✅ ShopifyQL daily city sessions updated for {brand_name} ({len(results)} rows)"
     )
+    return True
 
 
 def update_hourly_city_sessions_summary_from_shopifyql(
@@ -1027,6 +1090,7 @@ def update_hourly_city_sessions_summary_from_shopifyql(
             start_dt = backfill_start_dt.date()
             end_dt = backfill_end_dt.date()
 
+    status: Dict[str, Any] = {}
     results = fetch_shopify_hourly_city_sessions_via_shopifyql(
         shop_name=shop_name,
         api_version=api_version,
@@ -1034,17 +1098,23 @@ def update_hourly_city_sessions_summary_from_shopifyql(
         tz=tz,
         start_date=start_dt.isoformat(),
         end_date=end_dt.isoformat(),
+        status=status,
     )
 
     if not results:
         return set()
 
+    replace = _replaceable_hours(results, start_dt, end_dt, status, brand_name)
+
     if cursor is not None:
-        _do_upsert_hourly_city_sessions_shopify(results, cursor, connection, brand_name)
+        written = _do_upsert_hourly_city_sessions_shopify(results, cursor, connection, brand_name, replace)
+        if not written:
+            return set()
     else:
         try:
             with get_db_cursor(brand_index) as (c, conn):
-                _do_upsert_hourly_city_sessions_shopify(results, c, conn, brand_name)
+                if not _do_upsert_hourly_city_sessions_shopify(results, c, conn, brand_name, replace):
+                    return set()
         except Exception as e:
             logger.error(
                 f"❌ Error updating hourly city sessions summary for {brand_name}: {e}"
@@ -1054,34 +1124,45 @@ def update_hourly_city_sessions_summary_from_shopifyql(
     return {str(r['date']) for r in results if r.get('date')}
 
 
-def _do_upsert_hourly_city_sessions_shopify(results, cursor, connection, brand_name):
+def _do_upsert_hourly_city_sessions_shopify(results, cursor, connection, brand_name, replace_hours=()) -> bool:
+    """Hourly counterpart of _do_upsert_daily_city_sessions_shopify; replaces per (date, hour)."""
     cursor.execute(
         """
         CREATE TABLE IF NOT EXISTS hourly_city_sessions_summary_shopify (
             date DATE NOT NULL,
             hour TINYINT UNSIGNED NOT NULL,
             city VARCHAR(100) NOT NULL,
+            state VARCHAR(100) NOT NULL DEFAULT 'Unknown',
             sessions INT DEFAULT 0,
             atc_sessions INT DEFAULT 0,
-            PRIMARY KEY (date, hour, city)
+            PRIMARY KEY (date, hour, city, state)
         );
     """
     )
+    if not city_tables_have_state(cursor, brand_name, "hourly_city_sessions_summary_shopify"):
+        return False
+    if replace_hours:
+        placeholders = ",".join(["(%s, %s)"] * len(replace_hours))
+        cursor.execute(
+            f"DELETE FROM hourly_city_sessions_summary_shopify WHERE (date, hour) IN ({placeholders})",
+            tuple(value for pair in replace_hours for value in pair),
+        )
     for r in results:
         cursor.execute(
             """
-            INSERT INTO hourly_city_sessions_summary_shopify (date, hour, city, sessions, atc_sessions)
-            VALUES (%s, %s, %s, %s, %s)
+            INSERT INTO hourly_city_sessions_summary_shopify (date, hour, city, state, sessions, atc_sessions)
+            VALUES (%s, %s, %s, %s, %s, %s)
             ON DUPLICATE KEY UPDATE
                 sessions = VALUES(sessions),
                 atc_sessions = VALUES(atc_sessions);
         """,
-            (r["date"], r["hour"], r["city"], r["sessions"], r["atc_sessions"]),
+            (r["date"], r["hour"], r["city"], r["state"], r["sessions"], r["atc_sessions"]),
         )
     connection.commit()
     logger.info(
         f"✅ ShopifyQL hourly city sessions updated for {brand_name} ({len(results)} rows)"
     )
+    return True
 
 
 def update_sessions_summary_from_shopifyql(

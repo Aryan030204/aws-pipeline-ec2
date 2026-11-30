@@ -14,7 +14,8 @@ from zoneinfo import ZoneInfo
 
 from pipeline.state import IST, logger, brand_id_from_config
 from pipeline.db import autocommit_session, get_db_cursor, timed
-from pipeline.schema_migrations import ensure_summary_tables
+from pipeline.region import normalized_state_sql_expr
+from pipeline.schema_migrations import city_tables_have_state, ensure_summary_tables
 from pipeline.payment_mode import (
     brand_uses_unmapped_bucket,
     breakdown_select_sql,
@@ -835,7 +836,11 @@ def update_daily_citywise_summary_incremental(
         logger.debug(f"[{brand_name}] daily_citywise_summary: no dates to rebuild")
         return
 
+    if not city_tables_have_state(cursor, brand_name, "daily_citywise_summary"):
+        return
+
     city_expr = _normalized_city_sql_expr("shipping_city")
+    state_expr = normalized_state_sql_expr("shipping_province")
     pm = payment_predicates("payment_gateway_names", brand_uses_unmapped_bucket(brand_name))
     with timed(
         f"[{brand_name}] daily_citywise_summary incremental ({len(params)} date(s))"
@@ -847,13 +852,14 @@ def update_daily_citywise_summary_incremental(
 
         sql = f"""
         INSERT INTO daily_citywise_summary_stage (
-            date, city, total_orders, total_revenue, cod_orders, prepaid_orders, partially_paid_orders,
+            date, city, state, total_orders, total_revenue, cod_orders, prepaid_orders, partially_paid_orders,
             unmapped_orders, sessions, atc_sessions
         )
         WITH OrderAgg AS (
             SELECT
                 STR_TO_DATE(created_date, '%Y-%m-%d') AS date,
                 {city_expr} AS city,
+                {state_expr} AS state,
                 COUNT(DISTINCT order_id) AS total_orders,
                 SUM(COALESCE(total_price, 0)) AS total_revenue,
                 {count_distinct_orders(pm['cod'])} AS cod_orders,
@@ -862,26 +868,28 @@ def update_daily_citywise_summary_incremental(
                 {count_distinct_orders(pm['unmapped'])} AS unmapped_orders
             FROM shopify_orders
             WHERE created_date IN ({placeholders})
-            GROUP BY created_date, city
+            GROUP BY created_date, city, state
         ),
         SessionAgg AS (
             SELECT
                 date,
                 city,
+                state,
                 SUM(sessions) AS sessions,
                 SUM(atc_sessions) AS atc_sessions
             FROM daily_city_sessions_summary_shopify
             WHERE date IN ({placeholders})
-            GROUP BY date, city
+            GROUP BY date, city, state
         ),
         AllKeys AS (
-            SELECT date, city FROM OrderAgg
+            SELECT date, city, state FROM OrderAgg
             UNION
-            SELECT date, city FROM SessionAgg
+            SELECT date, city, state FROM SessionAgg
         )
         SELECT
             ak.date,
             ak.city,
+            ak.state,
             COALESCE(oa.total_orders, 0) AS total_orders,
             COALESCE(oa.total_revenue, 0) AS total_revenue,
             COALESCE(oa.cod_orders, 0) AS cod_orders,
@@ -891,8 +899,8 @@ def update_daily_citywise_summary_incremental(
             COALESCE(sa.sessions, 0) AS sessions,
             COALESCE(sa.atc_sessions, 0) AS atc_sessions
         FROM AllKeys ak
-        LEFT JOIN OrderAgg oa ON ak.date = oa.date AND ak.city = oa.city
-        LEFT JOIN SessionAgg sa ON ak.date = sa.date AND ak.city = sa.city
+        LEFT JOIN OrderAgg oa ON ak.date = oa.date AND ak.city = oa.city AND ak.state = oa.state
+        LEFT JOIN SessionAgg sa ON ak.date = sa.date AND ak.city = sa.city AND ak.state = sa.state
         """
         cursor.execute(sql, params + params)
         connection.commit()
@@ -915,7 +923,11 @@ def update_hourly_citywise_summary_incremental(
         logger.debug(f"[{brand_name}] hourly_citywise_summary: no dates to rebuild")
         return
 
+    if not city_tables_have_state(cursor, brand_name, "hourly_citywise_summary"):
+        return
+
     city_expr = _normalized_city_sql_expr("shipping_city")
+    state_expr = normalized_state_sql_expr("shipping_province")
     pm = payment_predicates("payment_gateway_names", brand_uses_unmapped_bucket(brand_name))
     with timed(
         f"[{brand_name}] hourly_citywise_summary incremental ({len(params)} date(s))"
@@ -927,7 +939,7 @@ def update_hourly_citywise_summary_incremental(
 
         sql = f"""
         INSERT INTO hourly_citywise_summary_stage (
-            date, hour, city, total_orders, total_revenue, cod_orders, prepaid_orders, partially_paid_orders,
+            date, hour, city, state, total_orders, total_revenue, cod_orders, prepaid_orders, partially_paid_orders,
             unmapped_orders, sessions, atc_sessions
         )
         WITH OrderAgg AS (
@@ -935,6 +947,7 @@ def update_hourly_citywise_summary_incremental(
                 STR_TO_DATE(created_date, '%Y-%m-%d') AS date,
                 HOUR(created_time) AS hour,
                 {city_expr} AS city,
+                {state_expr} AS state,
                 COUNT(DISTINCT order_id) AS total_orders,
                 SUM(COALESCE(total_price, 0)) AS total_revenue,
                 {count_distinct_orders(pm['cod'])} AS cod_orders,
@@ -944,28 +957,30 @@ def update_hourly_citywise_summary_incremental(
             FROM shopify_orders
             WHERE created_date IN ({placeholders})
               AND created_time IS NOT NULL
-            GROUP BY created_date, hour, city
+            GROUP BY created_date, hour, city, state
         ),
         SessionAgg AS (
             SELECT
                 date,
                 hour,
                 city,
+                state,
                 SUM(sessions) AS sessions,
                 SUM(atc_sessions) AS atc_sessions
             FROM hourly_city_sessions_summary_shopify
             WHERE date IN ({placeholders})
-            GROUP BY date, hour, city
+            GROUP BY date, hour, city, state
         ),
         AllKeys AS (
-            SELECT date, hour, city FROM OrderAgg
+            SELECT date, hour, city, state FROM OrderAgg
             UNION
-            SELECT date, hour, city FROM SessionAgg
+            SELECT date, hour, city, state FROM SessionAgg
         )
         SELECT
             ak.date,
             ak.hour,
             ak.city,
+            ak.state,
             COALESCE(oa.total_orders, 0) AS total_orders,
             COALESCE(oa.total_revenue, 0) AS total_revenue,
             COALESCE(oa.cod_orders, 0) AS cod_orders,
@@ -976,9 +991,9 @@ def update_hourly_citywise_summary_incremental(
             COALESCE(sa.atc_sessions, 0) AS atc_sessions
         FROM AllKeys ak
         LEFT JOIN OrderAgg oa
-            ON ak.date = oa.date AND ak.hour = oa.hour AND ak.city = oa.city
+            ON ak.date = oa.date AND ak.hour = oa.hour AND ak.city = oa.city AND ak.state = oa.state
         LEFT JOIN SessionAgg sa
-            ON ak.date = sa.date AND ak.hour = sa.hour AND ak.city = sa.city
+            ON ak.date = sa.date AND ak.hour = sa.hour AND ak.city = sa.city AND ak.state = sa.state
         """
         cursor.execute(sql, params + params)
         connection.commit()

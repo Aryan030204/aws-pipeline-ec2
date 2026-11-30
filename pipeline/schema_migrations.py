@@ -27,6 +27,7 @@ _schema_lock = threading.Lock()
 _preflight_done = set()
 _summary_tables_done = set()
 _ensure_failures = set()
+_city_state_ready = set()  # (brand_name, table) verified to have `state`
 
 
 def _note_ensure_failure(brand_index) -> None:
@@ -40,6 +41,30 @@ def reset_schema_memo() -> None:
         _preflight_done.clear()
         _summary_tables_done.clear()
         _ensure_failures.clear()
+        _city_state_ready.clear()
+
+
+def city_tables_have_state(cursor, brand_name: str, *tables: str) -> bool:
+    """True when every listed city table has the `state` column (migrations/010). Writers call this and skip the write
+    otherwise, because the old (date, city) primary key would silently merge states. Only a positive answer is
+    remembered, so running the migration takes effect without a restart."""
+    for table in tables:
+        with _schema_lock:
+            if (brand_name, table) in _city_state_ready:
+                continue
+        cursor.execute(f"SHOW COLUMNS FROM {table}")
+        columns = {
+            str(row.get("Field") if isinstance(row, dict) else row[0]).lower() for row in cursor.fetchall() or []
+        }
+        if "state" not in columns:
+            logger.error(
+                f"❌ [{brand_name}] {table} has no `state` column: run migrations/010_add_state_to_city_tables.sql "
+                "on this database. City-wise data is NOT being written until then."
+            )
+            return False
+        with _schema_lock:
+            _city_state_ready.add((brand_name, table))
+    return True
 
 
 def _ensure_columns(brand_index: int, table_name: str, column_defs: dict) -> None:
@@ -584,9 +609,10 @@ def _create_summary_tables(cursor, connection):
             CREATE TABLE IF NOT EXISTS daily_city_sessions_summary_shopify (
                 date DATE NOT NULL,
                 city VARCHAR(100) NOT NULL,
+                state VARCHAR(100) NOT NULL DEFAULT 'Unknown',
                 sessions INT DEFAULT 0,
                 atc_sessions INT DEFAULT 0,
-                PRIMARY KEY (date, city),
+                PRIMARY KEY (date, city, state),
                 KEY idx_date (date)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
         """)
@@ -596,9 +622,10 @@ def _create_summary_tables(cursor, connection):
                 date DATE NOT NULL,
                 hour TINYINT UNSIGNED NOT NULL,
                 city VARCHAR(100) NOT NULL,
+                state VARCHAR(100) NOT NULL DEFAULT 'Unknown',
                 sessions INT DEFAULT 0,
                 atc_sessions INT DEFAULT 0,
-                PRIMARY KEY (date, hour, city),
+                PRIMARY KEY (date, hour, city, state),
                 KEY idx_date (date),
                 KEY idx_date_hour (date, hour)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
@@ -608,6 +635,7 @@ def _create_summary_tables(cursor, connection):
             CREATE TABLE IF NOT EXISTS daily_citywise_summary (
                 date DATE NOT NULL,
                 city VARCHAR(100) NOT NULL,
+                state VARCHAR(100) NOT NULL DEFAULT 'Unknown',
                 total_orders INT DEFAULT 0,
                 total_revenue DECIMAL(12,2) DEFAULT 0,
                 cod_orders INT DEFAULT 0,
@@ -616,7 +644,7 @@ def _create_summary_tables(cursor, connection):
                 unmapped_orders INT DEFAULT 0,
                 sessions INT DEFAULT 0,
                 atc_sessions INT DEFAULT 0,
-                PRIMARY KEY (date, city),
+                PRIMARY KEY (date, city, state),
                 KEY idx_date (date)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
         """)
@@ -626,6 +654,7 @@ def _create_summary_tables(cursor, connection):
                 date DATE NOT NULL,
                 hour TINYINT UNSIGNED NOT NULL,
                 city VARCHAR(100) NOT NULL,
+                state VARCHAR(100) NOT NULL DEFAULT 'Unknown',
                 total_orders INT DEFAULT 0,
                 total_revenue DECIMAL(12,2) DEFAULT 0,
                 cod_orders INT DEFAULT 0,
@@ -634,7 +663,7 @@ def _create_summary_tables(cursor, connection):
                 unmapped_orders INT DEFAULT 0,
                 sessions INT DEFAULT 0,
                 atc_sessions INT DEFAULT 0,
-                PRIMARY KEY (date, hour, city),
+                PRIMARY KEY (date, hour, city, state),
                 KEY idx_date (date),
                 KEY idx_date_hour (date, hour)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

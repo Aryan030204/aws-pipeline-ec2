@@ -209,7 +209,8 @@ class _Conn:
 class SummaryQueriesIncludeUnmappedTests(unittest.TestCase):
     def _insert_sql(self, fn, *args):
         cursor = _RecordingCursor()
-        with mock.patch.object(si, "merge_staging_to_main_by_date"):
+        with mock.patch.object(si, "merge_staging_to_main_by_date"), \
+             mock.patch.object(si, "city_tables_have_state", return_value=True):  # migrations/010 applied
             fn(cursor, _Conn(), *args)
         return next(s for s in cursor.statements if s.startswith("INSERT INTO"))
 
