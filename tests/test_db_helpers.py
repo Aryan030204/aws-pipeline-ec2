@@ -25,6 +25,31 @@ class ExecutemanyChunkedTests(unittest.TestCase):
         self.assertEqual(conn.commit.call_count, 1)
 
 
+class PoolReleaseTests(unittest.TestCase):
+    def _pool(self):
+        return db.BrandConnectionPool({}, max_size=2)
+
+    def test_unread_result_is_drained_before_the_connection_is_pooled(self):
+        pool, cnx = self._pool(), MagicMock(unread_result=True, in_transaction=False)
+        pool.release(cnx)
+        cnx.consume_results.assert_called_once()
+        cnx.close.assert_not_called()
+        self.assertIs(pool._free.get_nowait(), cnx)
+
+    def test_a_connection_that_cannot_be_drained_is_closed_not_pooled(self):
+        pool, cnx = self._pool(), MagicMock(unread_result=True)
+        cnx.consume_results.side_effect = Exception("boom")
+        pool.release(cnx)
+        cnx.close.assert_called_once()
+        self.assertTrue(pool._free.empty())
+
+    def test_a_clean_connection_is_pooled_without_draining(self):
+        pool, cnx = self._pool(), MagicMock(unread_result=False, in_transaction=False)
+        pool.release(cnx)
+        cnx.consume_results.assert_not_called()
+        self.assertIs(pool._free.get_nowait(), cnx)
+
+
 class MiscTests(unittest.TestCase):
     def test_ssl_error_detection(self):
         self.assertTrue(db._is_ssl_connection_error(Exception("SSL handshake failed")))

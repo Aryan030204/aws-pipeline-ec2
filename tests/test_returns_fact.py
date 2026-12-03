@@ -68,5 +68,45 @@ class ReturnsFactBadDateTests(unittest.TestCase):
         self.assertEqual(changed, set())
 
 
+class EnsureReturnsFactUnreadResultTests(unittest.TestCase):
+    """The production failure: "Unread result found" on the connection used to escape the check's except block
+    (it called commit() on the same dirty connection) and fail the whole brand run."""
+
+    def test_leftover_rows_are_drained_before_the_checks_run(self):
+        conn = mock.MagicMock(unread_result=True)
+        check_cursor = conn.cursor.return_value
+        check_cursor.fetchone.return_value = {"Type": "enum('CANCEL','CANCEL (RTO)','REFUND')"}
+
+        def drained(*a, **k):
+            conn.unread_result = False
+
+        conn.consume_results.side_effect = drained
+        self.assertTrue(so._ensure_returns_fact_impl(mock.Mock(), conn))
+        conn.consume_results.assert_called_once()
+        conn.cursor.assert_called_once_with(buffered=True, dictionary=True)
+        check_cursor.close.assert_called_once()
+        conn.commit.assert_called_once()
+
+    def test_a_failing_check_returns_false_and_never_raises(self):
+        from mysql.connector.errors import InternalError
+
+        conn = mock.MagicMock(unread_result=False)
+        conn.cursor.return_value.execute.side_effect = InternalError("Unread result found")
+        conn.commit.side_effect = InternalError("Unread result found")
+        conn.rollback.side_effect = InternalError("Unread result found")
+        with self.assertLogs(so.logger, level="WARNING"):
+            self.assertFalse(so._ensure_returns_fact_impl(mock.Mock(), conn))
+        conn.commit.assert_not_called()  # the old except path committed on the dirty connection and re-raised
+
+    def test_a_failed_check_is_retried_on_the_next_run(self):
+        with mock.patch.object(so, "_ensure_returns_fact_impl", side_effect=[False, True]) as impl:
+            so._RETURNS_FACT_READY.discard(99)
+            so._ensure_returns_fact(None, None, brand_index=99)
+            so._ensure_returns_fact(None, None, brand_index=99)
+            so._ensure_returns_fact(None, None, brand_index=99)  # ready now: not checked again
+        self.assertEqual(impl.call_count, 2)
+        so._RETURNS_FACT_READY.discard(99)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -325,6 +325,17 @@ class BrandConnectionPool:
             # fall through to opening a fresh connection.
 
     def release(self, cnx) -> None:
+        # A connection with an unread result would make the next borrower's first statement fail with
+        # "Unread result found": drain it, or drop the connection if that fails.
+        try:
+            if cnx.unread_result:
+                cnx.consume_results()
+        except Exception:
+            try:
+                cnx.close()
+            except Exception:
+                pass
+            return
         try:
             if cnx.in_transaction:
                 cnx.rollback()

@@ -17,7 +17,7 @@ from pipeline.state import logger, sqlalchemy_engines
 
 # ---------------------------------------------------------------------------
 # Run-once-per-process bookkeeping. The schema never changes while the process
-# runs, yet every 10-minute tick used to re-run ~24 SHOW COLUMNS (preflight) and
+# runs, yet every scheduled tick used to re-run ~24 SHOW COLUMNS (preflight) and
 # ~21 CREATE TABLE IF NOT EXISTS + 5 SHOW COLUMNS + 3 failing ALTERs per brand
 # (ensure_summary_tables, called from several places). Each is now done once per
 # brand per process, and only remembered when it succeeded, so a failed attempt

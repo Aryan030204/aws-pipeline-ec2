@@ -66,26 +66,26 @@ class BackfillStartupRegistrationTests(unittest.TestCase):
         mode = register(sched, backfill_mode=False, groups={"15,45": [1, 2]})
         self.assertEqual(mode, "regular")
         calls = sched.add_job.call_args_list
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 1)  # only the group job: the 10-minute fallback job is gone
 
         group_args, group_kwargs = calls[0]
         self.assertEqual(group_args[1], "cron")
         self.assertEqual((group_kwargs["minute"], group_kwargs["second"]), ("15,45", 0))
         self.assertEqual(group_kwargs["id"], "pipeline_job_group_15_45")
+        self.assertEqual(
+            (group_kwargs["coalesce"], group_kwargs["max_instances"], group_kwargs["misfire_grace_time"]), (True, 1, 120)
+        )
+        self.assertNotIn("next_run_time", group_kwargs)  # regular mode does NOT run at startup
 
-        main_args, main_kwargs = calls[1]
-        self.assertIs(main_args[0], ab.run_data_pipeline)
-        self.assertEqual(main_args[1], "cron")
-        self.assertEqual(main_kwargs["minute"], "0,10,20,30,40,50")
-        self.assertEqual(main_kwargs["id"], "pipeline_job")
-        for kwargs in (group_kwargs, main_kwargs):
-            self.assertEqual((kwargs["coalesce"], kwargs["max_instances"], kwargs["misfire_grace_time"]), (True, 1, 120))
-            self.assertNotIn("next_run_time", kwargs)  # regular mode does NOT run at startup
-
-    def test_regular_mode_without_a_cron_map_registers_only_the_fallback_job(self):
+    def test_regular_mode_without_a_cron_map_registers_nothing(self):
         sched = mock.Mock()
-        register(sched, backfill_mode=False)
-        self.assertEqual([c.kwargs["id"] for c in sched.add_job.call_args_list], ["pipeline_job"])
+        self.assertEqual(register(sched, backfill_mode=False), "manual")
+        sched.add_job.assert_not_called()
+
+    def test_unscheduled_brands_are_the_active_ones_missing_from_the_map(self):
+        with mock.patch.object(ab, "active_brand_indices", [4, 1, 2, 3]):
+            self.assertEqual(ab.unscheduled_brand_indices({1: "0,30", 3: "15,45"}), [2, 4])
+            self.assertEqual(ab.unscheduled_brand_indices({}), [1, 2, 3, 4])
 
     def test_the_main_block_uses_the_shared_helper_with_the_effective_flags(self):
         source = inspect.getsource(ab)
@@ -114,7 +114,7 @@ class RealSchedulerStartupRunTests(unittest.TestCase):
                 sched.start()
                 self.assertTrue(ran.wait(timeout=10), "the backfill run did not start by itself")
             self.assertEqual(calls, [(ACTIVE, None)])
-            # a one-off job: it is gone after running, so nothing repeats every 10 minutes
+            # a one-off job: it is gone after running, so nothing repeats
             for _ in range(50):
                 if not sched.get_jobs():
                     break
@@ -128,13 +128,14 @@ class RealSchedulerStartupRunTests(unittest.TestCase):
         ran = threading.Event()
         sched = BackgroundScheduler(timezone=IST)
         try:
-            with mock.patch.object(ab, "run_data_pipeline", lambda: ran.set()):
-                register(sched, backfill_mode=False)
+            with mock.patch.object(ab, "_execute_pipeline_run", lambda *a, **k: ran.set()):
+                register(sched, backfill_mode=False, groups={"15,45": [1]})
                 sched.start()
                 self.assertFalse(ran.wait(timeout=1.0))
-            job = sched.get_job("pipeline_job")
+            self.assertIsNone(sched.get_job("pipeline_job"))
+            job = sched.get_job("pipeline_job_group_15_45")
             self.assertIsNotNone(job)
-            self.assertGreater(job.next_run_time, datetime.now(IST))  # waits for the next :00/:10/... tick
+            self.assertGreater(job.next_run_time, datetime.now(IST))  # waits for the group's next tick
         finally:
             sched.shutdown(wait=False)
 

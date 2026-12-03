@@ -386,7 +386,6 @@ from pipeline.orchestration import (
     ensure_session_tables,
     update_sessions_summary,
     process_single_brand,
-    run_data_pipeline,
     _parse_brands_cron_map,
     _group_brands_by_cron,
     _run_brand_group,
@@ -1251,10 +1250,12 @@ def register_pipeline_schedule(sched, self_run: bool, backfill_mode: bool, brand
       "backfill_once" BACKFILL_MODE=true: ONE run, immediately at startup (a container restart/rebuild starts the
                       backfill right away instead of waiting for the next :00/:10/... tick), using the BACKFILL_*
                       window, and NO recurring ticks. In backfill mode the ticks would only re-run the identical
-                      window every 10 minutes (and ingest nothing new, because the fetch is the window, not "since
+                      window on every tick (and ingest nothing new, because the fetch is the window, not "since
                       the last order"), so the backfill is a single run; set BACKFILL_MODE=false and restart to
                       resume the regular schedule.
-      "regular"       the usual cron jobs: the per-brand BRANDS_CRON_MAP groups plus the 10-minute fallback job.
+      "regular"       one cron job per distinct BRANDS_CRON_MAP group. There is no fallback job: an active brand
+                      with no map entry is not scheduled and runs only via POST /trigger.
+      SELF_RUN=true with an empty BRANDS_CRON_MAP registers nothing and also returns "manual".
     """
     if not self_run:
         return "manual"
@@ -1290,21 +1291,12 @@ def register_pipeline_schedule(sched, self_run: bool, backfill_mode: bool, brand
             id=f"pipeline_job_group_{sanitized}",
         )
 
-    # Always registered, even when every active brand happens to be
-    # mapped today - cheap no-op otherwise, and a brand added later with
-    # no map entry still runs somewhere without a redeploy.
-    sched.add_job(
-        run_data_pipeline,
-        "cron",
-        minute="0,10,20,30,40,50",
-        second=0,
-        coalesce=True,
-        max_instances=1,
-        misfire_grace_time=120,
-        replace_existing=True,
-        id="pipeline_job",
-    )
-    return "regular"
+    return "regular" if brand_cron_groups else "manual"
+
+
+def unscheduled_brand_indices(brands_cron_map: dict) -> List[int]:
+    """Active brands with no BRANDS_CRON_MAP entry: these are never run automatically, only via POST /trigger."""
+    return sorted(i for i in active_brand_indices if i not in brands_cron_map)
 
 
 # ---------------------------
@@ -1313,11 +1305,9 @@ def register_pipeline_schedule(sched, self_run: bool, backfill_mode: bool, brand
 if __name__ == "__main__":
     initialize_brand_configs()
 
-    # Conditionally schedule the pipeline. BRANDS_CRON_MAP lets some brands
-    # run on their own hourly cadence instead of the shared every-10-min job
-    # (see pipeline/orchestration.py's _parse_brands_cron_map docstring) - a
-    # brand not in the map (including every brand, when it's empty/unset)
-    # keeps running on the legacy fallback job below, unchanged.
+    # BRANDS_CRON_MAP is the only automatic schedule: each brand runs on its
+    # own minute-list (see pipeline/orchestration.py's _parse_brands_cron_map).
+    # A brand not in the map is not scheduled and runs only via POST /trigger.
     brands_cron_map = _parse_brands_cron_map()
     brand_cron_groups = _group_brands_by_cron(brands_cron_map)
 
@@ -1337,13 +1327,22 @@ if __name__ == "__main__":
     elif schedule_mode == "regular":
         for cron_value, group_indices in brand_cron_groups.items():
             logger.info(f"   - Schedule: brands {group_indices} at minute {cron_value} every hour")
-        logger.info("   - Schedule: all other active brands every 10 mins (:00,:10,:20,:30,:40,:50)")
+    elif SELF_RUN:
+        logger.warning("   - Schedule: NONE - BRANDS_CRON_MAP is empty, so no brand runs automatically (POST /trigger only)")
     else:
         logger.info("   - Schedule: MANUAL ONLY (SELF_RUN=false)")
         if BACKFILL_MODE:
             logger.warning(
                 "BACKFILL_MODE is on but SELF_RUN=false, so the backfill will NOT start by itself; "
                 "POST /trigger to run it (or set SELF_RUN=true)"
+            )
+
+    if SELF_RUN and schedule_mode != "backfill_once":
+        unscheduled = unscheduled_brand_indices(brands_cron_map)
+        if unscheduled:
+            logger.warning(
+                f"Active brands {unscheduled} have no BRANDS_CRON_MAP entry: they are NOT scheduled and run "
+                "only via POST /trigger"
             )
 
     if DISCOUNT_DASHBOARD_ONLY_MODE:

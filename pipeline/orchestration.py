@@ -1,8 +1,8 @@
 """
 Per-brand pipeline orchestration: session/web-vitals refresh
 (update_sessions_summary), the full per-brand order ETL pass
-(process_single_brand), the top-level job runner invoked by APScheduler
-and manual triggers (run_data_pipeline), and the Flask routes
+(process_single_brand), the top-level job runner invoked by the
+BRANDS_CRON_MAP group jobs and manual triggers (_execute_pipeline_run), and the Flask routes
 (/trigger, /health).
 """
 
@@ -516,7 +516,7 @@ def _process_order_stream(
     """Process one order stream (NEW -> shopify_orders, UPDATED -> shopify_orders_update) for a brand.
 
     The overall fetch window is the same as ever (the BACKFILL_* window, or `watermark + 1s .. now`), but it is walked in
-    ascending sub-windows of ORDER_FETCH_WINDOW_HOURS (default 24h; a shorter window, i.e. a normal 10-minute tick,
+    ascending sub-windows of ORDER_FETCH_WINDOW_HOURS (default 24h; a shorter window, i.e. a normal scheduled tick,
     stays ONE request). Each sub-window is fetched, loaded (a backfill replaces exactly that sub-window in the same
     transaction as its insert) and released before the next one, so memory is bounded by one window.
 
@@ -893,16 +893,14 @@ def process_single_brand(brand_index: int, job_id: Optional[str] = None) -> Dict
 # ---------------------------
 def _parse_brands_cron_map() -> Dict[int, str]:
     """
-    BRANDS_CRON_MAP (JSON {"<brand_index>": "<minute-list>"}) lets some
-    brands run on their own hourly cadence instead of the shared every-10-min
-    job - e.g. {"3": "15,45", "1": "0,30"} runs brand 3 at :15/:45 and brand 1
-    at :00/:30. Values are minute-lists only, same shape as the legacy job's
-    own minute= kwarg (hourly, no hour/day fields). Same tolerant-JSON
-    pattern as pipeline/intent_events.py's _parse_intent_db_map: invalid
-    JSON, a non-dict, or a non-numeric key is logged and skipped rather than
-    raising - a brand not present here (including an empty/unset map) simply
-    falls through to the legacy fallback job (see run_data_pipeline below),
-    so this is opt-in per brand and fully backward compatible.
+    BRANDS_CRON_MAP (JSON {"<brand_index>": "<minute-list>"}) is the
+    pipeline's only automatic schedule - e.g. {"3": "15,45", "1": "0,30"}
+    runs brand 3 at :15/:45 and brand 1 at :00/:30. Values are minute-lists
+    only (hourly, no hour/day fields). Invalid JSON, a non-dict, or a
+    non-numeric key is logged and skipped rather than raising. A brand not
+    present here (including every brand, when the map is empty/unset) is
+    not scheduled at all and runs only via POST /trigger; a startup warning
+    names those brands. Read once at startup; changing it needs a restart.
     """
     raw = os.environ.get("BRANDS_CRON_MAP", "{}")
     try:
@@ -962,8 +960,8 @@ def _execute_pipeline_run(target_indices: List[int], run_id: Optional[str] = Non
     The actual ETL run: preflight migrations, per-brand ThreadPoolExecutor,
     cache/UTM triggers, and (when run_id is given - only manual/dashboard
     triggers pass one) the STARTED/COMPLETED/FAILED webhook calls. Shared by
-    every caller - the legacy fallback job (run_data_pipeline), each
-    per-cron-group job (_run_brand_group), and manual /trigger - so
+    every caller - each per-cron-group job (_run_brand_group), the backfill
+    startup run, and manual /trigger - so
     BACKFILL_MODE/BACKFILL_BRAND_INDICES filtering lives here, once, and
     applies uniformly regardless of who supplied target_indices.
     """
@@ -1131,23 +1129,6 @@ def _execute_pipeline_run(target_indices: List[int], run_id: Optional[str] = Non
                 logger.error(f"❌ Failed to send FAILED webhook: {e}")
 
 
-def run_data_pipeline() -> None:
-    """
-    The legacy fallback cron job (still id "pipeline_job", still
-    minute="0,10,20,30,40,50" every hour - see aws_background.py's
-    scheduler registration). Runs every active brand that ISN'T a key in
-    BRANDS_CRON_MAP, so a brand with no per-brand cron entry (including
-    every brand, when the map is empty/unset) keeps running exactly as
-    before - opt-in per brand, fully backward compatible. Note the map is
-    only read once at process startup (module import time, via the
-    BRANDS_CRON_MAP env var), so changing it requires a restart to take
-    effect, same as every other env-driven config in this pipeline.
-    """
-    mapped_indices = set(_parse_brands_cron_map())
-    target_indices = [i for i in active_brand_indices if i not in mapped_indices]
-    _execute_pipeline_run(target_indices, run_id=None)
-
-
 def _run_brand_group(brand_indices: List[int]):
     """
     Builds one no-argument callable per distinct BRANDS_CRON_MAP cron value,
@@ -1222,11 +1203,9 @@ def manual_trigger():
     else:
         target_indices = list(active_brand_indices)
 
-    # A dedicated one-off job per manual trigger (rather than reusing the
-    # shared cron job id) so run_id/target_indices are bound directly as its
-    # arguments - unambiguous even with several per-brand-group jobs
-    # registered, unlike the previous shared-queue handoff onto a single
-    # "pipeline_job".
+    # A dedicated one-off job per manual trigger (never a cron group's job
+    # id) so run_id/target_indices are bound directly as its arguments -
+    # unambiguous even with several per-brand-group jobs registered.
     try:
         job_id = f"manual_trigger_{uuid.uuid4().hex[:8]}"
         scheduler.add_job(

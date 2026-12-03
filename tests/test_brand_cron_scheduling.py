@@ -51,22 +51,9 @@ class GroupBrandsByCronTests(unittest.TestCase):
         self.assertEqual(groups["0,30"], [1, 6, 8])
 
 
-class RunDataPipelineFallbackTests(unittest.TestCase):
-    def test_only_unmapped_brands_are_included(self):
-        with mock.patch.object(orchestration, "active_brand_indices", [1, 2, 3, 4]), \
-             mock.patch.object(orchestration, "_parse_brands_cron_map", return_value={3: "15,45", 4: "15,45"}), \
-             mock.patch.object(orchestration, "_execute_pipeline_run") as execute:
-            orchestration.run_data_pipeline()
-
-        execute.assert_called_once_with([1, 2], run_id=None)
-
-    def test_empty_map_runs_every_active_brand(self):
-        with mock.patch.object(orchestration, "active_brand_indices", [1, 2, 3]), \
-             mock.patch.object(orchestration, "_parse_brands_cron_map", return_value={}), \
-             mock.patch.object(orchestration, "_execute_pipeline_run") as execute:
-            orchestration.run_data_pipeline()
-
-        execute.assert_called_once_with([1, 2, 3], run_id=None)
+class TenMinuteFallbackRemovedTests(unittest.TestCase):
+    def test_the_legacy_fallback_runner_no_longer_exists(self):
+        self.assertFalse(hasattr(orchestration, "run_data_pipeline"))
 
 
 class RunBrandGroupTests(unittest.TestCase):
@@ -271,12 +258,12 @@ class ManualTriggerTests(unittest.TestCase):
 
 class SchedulerRegistrationTests(unittest.TestCase):
     """
-    These exercise the registration logic conceptually (grouping + fallback
+    These exercise the registration logic conceptually (grouping + group
     job id/minute values) without re-running aws_background.py's __main__
     block (which has real side effects - Flask app.run(), DB pool setup).
     """
 
-    def test_group_and_fallback_job_ids_and_minutes(self):
+    def test_group_job_ids_and_minutes(self):
         cron_map = {1: "0,30", 2: "0,30", 3: "15,45", 4: "15,45"}
         groups = orchestration._group_brands_by_cron(cron_map)
 
@@ -284,13 +271,12 @@ class SchedulerRegistrationTests(unittest.TestCase):
         for cron_value, group_indices in groups.items():
             sanitized = "".join(ch if ch.isalnum() else "_" for ch in cron_value)
             registered.append((f"pipeline_job_group_{sanitized}", cron_value, group_indices))
-        registered.append(("pipeline_job", "0,10,20,30,40,50", None))
 
         job_ids = [r[0] for r in registered]
         self.assertEqual(len(job_ids), len(set(job_ids)))  # all unique
         self.assertIn(("pipeline_job_group_0_30", "0,30", [1, 2]), registered)
         self.assertIn(("pipeline_job_group_15_45", "15,45", [3, 4]), registered)
-        self.assertIn(("pipeline_job", "0,10,20,30,40,50", None), registered)
+        self.assertNotIn("pipeline_job", job_ids)
 
 
 if __name__ == "__main__":

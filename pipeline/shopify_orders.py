@@ -570,7 +570,41 @@ def _ensure_returns_fact(cursor, connection, brand_index=None):
     _ensure_returns_fact_impl(cursor, connection)
 
 
+def _drain_unread_result(connection) -> None:
+    """Reads and discards whatever result an earlier user of this connection left unread, so the next statement
+    does not fail with "Unread result found"."""
+    if getattr(connection, "unread_result", False):
+        connection.consume_results()
+
+
 def _ensure_returns_fact_impl(cursor, connection) -> bool:
+    """`cursor` is unused (kept for callers): the checks run on their own buffered cursor, so a fetchone() can never
+    leave rows behind on the shared connection. A failure is logged and returns False (retried next run); it never
+    raises, because the brand's order load must not fail over a schema check."""
+    check_cursor = None
+    try:
+        _drain_unread_result(connection)
+        check_cursor = connection.cursor(buffered=True, dictionary=True)
+        ok = _run_returns_fact_checks(check_cursor)
+        connection.commit()
+        return ok
+    except Exception as e:
+        logger.warning(f"⚠️ returns_fact event_type migration check failed: {e}")
+        try:
+            _drain_unread_result(connection)
+            connection.rollback()
+        except Exception as cleanup_err:
+            logger.warning(f"⚠️ returns_fact check cleanup failed: {cleanup_err}")
+        return False
+    finally:
+        if check_cursor is not None:
+            try:
+                check_cursor.close()
+            except Exception:
+                pass
+
+
+def _run_returns_fact_checks(cursor) -> bool:
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS returns_fact (
           order_id     BIGINT        NOT NULL,
@@ -583,42 +617,36 @@ def _ensure_returns_fact_impl(cursor, connection) -> bool:
           KEY idx_order_created_date_event_type (order_created_date, event_type)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
     """)
-    try:
-        cursor.execute("SHOW COLUMNS FROM returns_fact LIKE 'event_type'")
-        row = cursor.fetchone()
-        if row:
-            type_value = row.get("Type") if isinstance(row, dict) else row[1]
-            if "CANCEL (RTO)" not in str(type_value):
-                cursor.execute("""
-                    ALTER TABLE returns_fact
-                    MODIFY COLUMN event_type ENUM('CANCEL','CANCEL (RTO)','REFUND') NOT NULL
-                """)
-        cursor.execute("SHOW COLUMNS FROM returns_fact LIKE 'order_created_date'")
-        created_date_row = cursor.fetchone()
-        if not created_date_row:
+    cursor.execute("SHOW COLUMNS FROM returns_fact LIKE 'event_type'")
+    row = cursor.fetchone()
+    if row:
+        type_value = row.get("Type") if isinstance(row, dict) else row[1]
+        if "CANCEL (RTO)" not in str(type_value):
             cursor.execute("""
                 ALTER TABLE returns_fact
-                ADD COLUMN order_created_date DATE NULL AFTER event_date
+                MODIFY COLUMN event_type ENUM('CANCEL','CANCEL (RTO)','REFUND') NOT NULL
             """)
+    cursor.execute("SHOW COLUMNS FROM returns_fact LIKE 'order_created_date'")
+    created_date_row = cursor.fetchone()
+    if not created_date_row:
         cursor.execute("""
-            SELECT 1
-            FROM information_schema.statistics
-            WHERE table_schema = DATABASE()
-              AND table_name = 'returns_fact'
-              AND index_name = 'idx_order_created_date_event_type'
-            LIMIT 1
+            ALTER TABLE returns_fact
+            ADD COLUMN order_created_date DATE NULL AFTER event_date
         """)
-        index_row = cursor.fetchone()
-        if not index_row:
-            cursor.execute("""
-                ALTER TABLE returns_fact
-                ADD INDEX idx_order_created_date_event_type (order_created_date, event_type)
-            """)
-    except Exception as e:
-        logger.warning(f"⚠️ returns_fact event_type migration check failed: {e}")
-        connection.commit()
-        return False
-    connection.commit()
+    cursor.execute("""
+        SELECT 1
+        FROM information_schema.statistics
+        WHERE table_schema = DATABASE()
+          AND table_name = 'returns_fact'
+          AND index_name = 'idx_order_created_date_event_type'
+        LIMIT 1
+    """)
+    index_row = cursor.fetchone()
+    if not index_row:
+        cursor.execute("""
+            ALTER TABLE returns_fact
+            ADD INDEX idx_order_created_date_event_type (order_created_date, event_type)
+        """)
     return True
 
 
