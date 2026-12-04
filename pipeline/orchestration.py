@@ -44,7 +44,8 @@ from pipeline.notifications import (
     trigger_cache_pipeline,
     trigger_utm_pipeline,
 )
-from pipeline import mem_probe
+from pipeline import app_channels, mem_probe
+from pipeline.app_channels import lookup_app_names, parse_app_id_mapping, unknown_app_ids
 from pipeline.metrics_logging import log_pipeline_run_metrics_async
 from pipeline.shopify_orders import (
     fetch_orders,
@@ -359,6 +360,33 @@ class _OrderStreamTotals(NamedTuple):
 _NO_RESULT = _WindowResult(True, True, 0, set(), set(), None)
 
 
+def _learn_new_channels(
+    orders: List[Dict],
+    app_id_mapping: Dict[str, str],
+    learned: Dict[str, str],
+    shop_name: Optional[str],
+    access_token: str,
+    brand_name: str,
+) -> None:
+    """Names the order app IDs missing from the brand's mapping (one GraphQL lookup) and adds them to the mapping IN
+    PLACE, so this window's rows and every later window are stored with the name. Never raises: an unnamed ID just
+    keeps being stored as the bare ID, as before, and is retried next run."""
+    try:
+        unknown = unknown_app_ids(orders, app_id_mapping)
+        if not unknown:
+            return
+        names = lookup_app_names(shop_name, access_token, unknown, brand_name=brand_name)
+        if names:
+            app_id_mapping.update(names)
+            learned.update(names)
+            logger.info(f"[{brand_name}] learned new sales channel(s): {names}")
+        missing = sorted(set(unknown) - set(names))
+        if missing:
+            logger.warning(f"[{brand_name}] sales channel app ID(s) not in the mapping and not named by Shopify: {missing}")
+    except Exception as e:
+        logger.warning(f"[{brand_name}] sales channel lookup failed: {e}")
+
+
 def _fetch_and_load_window(
     process: Dict[str, str],
     window,
@@ -373,6 +401,8 @@ def _fetch_and_load_window(
     cursor,
     connection,
     label: str,
+    shop_name: Optional[str] = None,
+    learned: Optional[Dict[str, str]] = None,
 ) -> _WindowResult:
     """Fetch ONE sub-window, load it, run its per-order side effects, and return only small aggregates.
 
@@ -435,6 +465,9 @@ def _fetch_and_load_window(
                 f"📅 Affected dates for {process['type']}: "
                 f"{len(new_dates)} date(s) ({min(new_dates)}..{max(new_dates)})"
             )
+
+    if learned is not None:
+        _learn_new_channels(filtered, app_id_mapping, learned, shop_name, access_token, brand_name)
 
     df = transform_orders_to_df_optimized(filtered, app_id_mapping, tz)
     rows_in_window = len(df)
@@ -513,6 +546,7 @@ def _process_order_stream(
     cursor,
     connection,
     errors: List[str],
+    learned: Optional[Dict[str, str]] = None,
 ) -> Optional[_OrderStreamTotals]:
     """Process one order stream (NEW -> shopify_orders, UPDATED -> shopify_orders_update) for a brand.
 
@@ -590,6 +624,8 @@ def _process_order_stream(
             cursor=cursor,
             connection=connection,
             label=label,
+            shop_name=shop_name,
+            learned=learned,
         )
         if not result.complete:
             message = (
@@ -669,13 +705,21 @@ def process_single_brand(brand_index: int, job_id: Optional[str] = None) -> Dict
 
     # mapping
     app_id_mapping_str = os.environ.get(f"APP_ID_MAPPING_{brand_index}", "{}")
-    try:
-        app_id_mapping = json.loads(app_id_mapping_str)
-    except json.JSONDecodeError:
-        logger.warning(
-            f"⚠️ Invalid JSON in APP_ID_MAPPING_{brand_index} for {brand_name}. Using empty mapping."
+    app_id_mapping, mapping_repaired, mapping_usable = parse_app_id_mapping(app_id_mapping_str)
+    if not mapping_usable:
+        logger.error(
+            f"❌ APP_ID_MAPPING_{brand_index} for {brand_name} is not valid JSON and could not be repaired: "
+            "using an empty mapping (channels show as app IDs) - fix it in pipelinecreds"
         )
-        app_id_mapping = {}
+    elif mapping_repaired:
+        logger.warning(
+            f"⚠️ APP_ID_MAPPING_{brand_index} for {brand_name} had invalid JSON (trailing comma); repaired it for "
+            "this run and it will be saved back corrected"
+        )
+    # Sales channels learned this run (app ID -> name); None = feature off or the stored mapping is unusable.
+    learned_channels: Optional[Dict[str, str]] = (
+        {} if app_channels.APP_CHANNEL_SYNC and mapping_usable else None
+    )
     # >>> Add these logs right here <<<
     logger.info(
         f"APP_ID_MAPPING_{brand_index} for {brand_name}: "
@@ -734,6 +778,7 @@ def process_single_brand(brand_index: int, job_id: Optional[str] = None) -> Dict
                 cursor=cursor,
                 connection=connection,
                 errors=errors,
+                learned=learned_channels,
             )
             if totals is None:
                 continue
@@ -743,6 +788,20 @@ def process_single_brand(brand_index: int, job_id: Optional[str] = None) -> Dict
                 updated_orders_count = totals.orders
             affected_dates.update(totals.affected_dates)
             rto_affected_dates.update(totals.rto_affected_dates)
+
+        if learned_channels is not None and (learned_channels or mapping_repaired):
+            saved = app_channels.save_app_id_mapping(brand_index, learned_channels, brand_name=brand_name)
+            if not saved and app_channels.mongo_configured():
+                errors.append("app_id_mapping: new sales channels were not saved (see log)")
+        if learned_channels:
+            try:
+                renamed_dates = app_channels.rename_rows_with_bare_ids(
+                    cursor, connection, learned_channels, brand_name=brand_name
+                )
+                affected_dates.update(renamed_dates)
+            except Exception as e:
+                logger.error(f"[{brand_name}] renaming rows with bare app IDs failed: {e}")
+                errors.append(f"sales channel rename: {e}")
 
         if aws_background.DISCOUNT_DASHBOARD_BACKFILL:
             logger.info(f"🔁 Starting discount dashboard backfill for {brand_name}")
