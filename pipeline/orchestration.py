@@ -109,15 +109,16 @@ def _get_last_order_with_cursor(cursor, table_name: str) -> Optional[Dict]:
 
 
 def get_last_order(brand_index: int, table_name: str, cursor=None) -> Optional[Dict]:
+    """None only when the table really is empty. A database error is raised, not turned into None: callers read None
+    as "no initial data" and skip the stream, which silently stopped a brand's order sync."""
     try:
         if cursor is None:
             with get_db_cursor(brand_index) as (c, _):
                 return _get_last_order_with_cursor(c, table_name)
-        else:
-            return _get_last_order_with_cursor(cursor, table_name)
+        return _get_last_order_with_cursor(cursor, table_name)
     except mysql.connector.Error as err:
         logger.error(f"Error getting last order from {table_name}: {err}")
-        return None
+        raise
 
 
 # ---------------------------

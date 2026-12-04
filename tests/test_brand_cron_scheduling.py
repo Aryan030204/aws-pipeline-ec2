@@ -51,6 +51,24 @@ class GroupBrandsByCronTests(unittest.TestCase):
         self.assertEqual(groups["0,30"], [1, 6, 8])
 
 
+class GetLastOrderTests(unittest.TestCase):
+    """A DB error used to come back as None, which the order stream logs as "No initial data ... Skipping": TMC's
+    orders silently stopped syncing. It must surface as an error instead."""
+
+    def test_a_database_error_is_raised_not_reported_as_an_empty_table(self):
+        import mysql.connector
+
+        cursor = mock.Mock()
+        cursor.execute.side_effect = mysql.connector.errors.InternalError("Unread result found")
+        with self.assertRaises(mysql.connector.Error):
+            orchestration.get_last_order(3, "shopify_orders", cursor=cursor)
+
+    def test_an_empty_table_is_still_none(self):
+        cursor = mock.Mock()
+        cursor.fetchone.return_value = None
+        self.assertIsNone(orchestration.get_last_order(3, "shopify_orders", cursor=cursor))
+
+
 class TenMinuteFallbackRemovedTests(unittest.TestCase):
     def test_the_legacy_fallback_runner_no_longer_exists(self):
         self.assertFalse(hasattr(orchestration, "run_data_pipeline"))

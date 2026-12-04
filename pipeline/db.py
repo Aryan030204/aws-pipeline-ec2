@@ -282,6 +282,31 @@ def _connector_config_without_ssl(config: Dict[str, Any]) -> Dict[str, Any]:
     return clean
 
 
+def _connection_is_in_step(cnx) -> bool:
+    """Health check for a pooled connection before it is handed out again.
+
+    A ping is not enough: when a connection is out of step with the server (a reply is still waiting on the socket
+    while the connector's flags say the connection is clean), the ping reads that stale OK reply and passes, and every
+    later statement then reads the previous statement's reply ("Unread result found" a few statements later). A real
+    SELECT 1 whose answer is checked catches that: an out-of-step connection returns the wrong reply."""
+    cursor = None
+    try:
+        if cnx.unread_result or cnx.have_next_result:
+            return False
+        cursor = cnx.cursor()
+        cursor.execute("SELECT 1")
+        rows = cursor.fetchall()
+        return rows == [(1,)] and not cnx.unread_result and not cnx.have_next_result
+    except Exception:
+        return False
+    finally:
+        if cursor is not None:
+            try:
+                cursor.close()
+            except Exception:
+                pass
+
+
 class BrandConnectionPool:
     """
     A small, lazy per-brand connection pool - deliberately NOT
@@ -315,14 +340,14 @@ class BrandConnectionPool:
                 cnx = self._free.get_nowait()
             except queue.Empty:
                 return mysql.connector.connect(**self._config), False
-            if cnx.is_connected():
+            if _connection_is_in_step(cnx):
                 return cnx, True
             try:
                 cnx.close()
             except Exception:
                 pass
-            # Stale connection discarded - loop to try the next free one, or
-            # fall through to opening a fresh connection.
+            # Stale or out-of-step connection discarded - loop to try the next
+            # free one, or fall through to opening a fresh connection.
 
     def release(self, cnx) -> None:
         # A connection with an unread result would make the next borrower's first statement fail with
@@ -371,6 +396,16 @@ class _PooledConnectionHandle:
 
     def __setattr__(self, name, value):
         setattr(object.__getattribute__(self, "_cnx"), name, value)
+
+    def discard(self) -> None:
+        """Truly close the connection instead of returning it to the pool: used when the block that held it failed,
+        because such a connection may be out of step with the server and would break the next run that borrows it."""
+        if not object.__getattribute__(self, "_released"):
+            object.__setattr__(self, "_released", True)
+            try:
+                object.__getattribute__(self, "_cnx").close()
+            except Exception:
+                pass
 
     def close(self) -> None:
         if not object.__getattribute__(self, "_released"):
@@ -557,9 +592,19 @@ def get_db_connection(
             f"Failed opening database connection for brand {brand_index}"
         )
 
+    failed = False
     try:
         yield cnx
-    except Exception:
+    except Exception as e:
+        failed = True
+        logger.warning(
+            "DB_CONNECTION_DISCARDED brand=%s brand_index=%s thread=%s error=%s: %s",
+            brand_name,
+            brand_index,
+            threading.current_thread().name,
+            type(e).__name__,
+            e,
+        )
         try:
             if cnx.in_transaction:
                 cnx.rollback()
@@ -568,12 +613,17 @@ def get_db_connection(
         raise
     finally:
         try:
-            try:
-                if cnx.in_transaction:
-                    cnx.rollback()
-            except Exception:
-                pass
-            cnx.close()
+            if not failed:
+                try:
+                    if cnx.in_transaction:
+                        cnx.rollback()
+                except Exception:
+                    pass
+            if failed and isinstance(cnx, _PooledConnectionHandle):
+                # Never hand a connection from a failed block back to the pool (see discard()).
+                cnx.discard()
+            else:
+                cnx.close()
         finally:
             _metric_dec("active_connector_connections")
             logger.info(
