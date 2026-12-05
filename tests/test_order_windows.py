@@ -153,15 +153,15 @@ class ConcurrencyTests(unittest.TestCase):
         self.assertEqual(orchestration.resolve_brand_concurrency(0, False, {})[0], 1)
 
     def test_the_run_uses_the_resolver_and_a_failing_brand_thread_still_surfaces(self):
-        # _execute_pipeline_run feeds the resolver's value to ThreadPoolExecutor and keeps its existing as_completed
-        # handling: an exception in a worker thread is turned into a failed metrics row, not swallowed.
+        # _execute_pipeline_run feeds the resolver's value to the brand runner (_run_brands), which turns an exception
+        # in a brand thread into a failed metrics row instead of swallowing it (behaviour: tests/test_stability_fixes.py).
         import inspect
 
         source = inspect.getsource(orchestration._execute_pipeline_run)
         self.assertIn("resolve_brand_concurrency(len(target_indices), backfill_run)", source)
-        self.assertIn("ThreadPoolExecutor(max_workers=max_workers)", source)
-        self.assertIn("fut.result()", source)
-        self.assertIn("success=False, error_message=str(e)", source)
+        self.assertIn("_run_brands(target_indices, job_id, max_workers, timeout_s)", source)
+        runner = inspect.getsource(orchestration._run_brands)
+        self.assertIn("success=False, error_message=str(e)", runner)
 
 
 # ---------------------------------------------------------------------------------------------------

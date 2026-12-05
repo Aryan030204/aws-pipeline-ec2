@@ -1,4 +1,3 @@
-import datetime
 import os
 import unittest
 from unittest import mock
@@ -101,7 +100,7 @@ class FakeCollection:
         self.interfere = list(interfere)
         self.updates = 0
 
-    def find_one(self, query, _projection=None):
+    def find_one(self, query, _projection=None, **_kwargs):
         return {"brand_id": query["brand_id"], "app_id_mapping": self.raw}
 
     def update_one(self, query, update):
@@ -170,22 +169,6 @@ class SaveTests(unittest.TestCase):
             self.assertFalse(app_channels.mongo_configured())
             self.assertFalse(app_channels.save_app_id_mapping(5, {"2": "New"}))
 
-
-class RenameTests(unittest.TestCase):
-    def test_updates_both_tables_and_returns_dates(self):
-        cursor, connection = MagicMock(), MagicMock()
-        cursor.fetchall.side_effect = [
-            [{"created_date": datetime.date(2026, 12, 1)}],
-            [{"created_date": datetime.date(2026, 12, 1)}, {"created_date": datetime.date(2026, 12, 2)}],
-        ]
-        cursor.rowcount = 2
-        dates = app_channels.rename_rows_with_bare_ids(cursor, connection, {"999": "Gokwik"}, "B")
-        self.assertEqual(dates, {"2026-12-01", "2026-12-02"})
-        updates = [c for c in cursor.execute.call_args_list if c.args[0].startswith("UPDATE")]
-        self.assertEqual([u.args[0].split()[1] for u in updates], ["shopify_orders", "shopify_orders_update"])
-        for u in updates:
-            self.assertEqual(u.args[1], ("Gokwik", "999", "999"))
-        connection.commit.assert_called_once()
 
 
 class LearnHookTests(unittest.TestCase):

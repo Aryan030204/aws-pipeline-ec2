@@ -18,7 +18,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 from pipeline.state import IST, logger
-from pipeline.db import get_db_cursor, timed
+from pipeline.db import get_db_cursor, revive_connection, timed
 from pipeline.region import normalize_state_name
 from pipeline.schema_migrations import city_tables_have_state
 
@@ -469,46 +469,95 @@ def fetch_shopify_hourly_sessions_via_shopifyql(
             pass
 
 
-CITY_QUERY_ROW_LIMIT = 10000  # the LIMIT of both city queries; a response this long may be cut off
+CITY_QUERY_ROW_LIMIT = 10000  # Shopify returns at most this many rows per city query
+
+# The city queries used to ask for several days at once with LIMIT 10000 and ORDER BY day ASC: once a brand had more
+# (day, [hour,] city, region) combinations than that, Shopify dropped the NEWEST rows (today's latest hours), so
+# city-wise data stopped mid-day. Now every request covers ONE day, and a day that still reaches the limit is fetched
+# again split by region (state), halving the region batches until each reply is complete. A batch of a single region
+# that still reaches the limit is the only case left where rows can be missing; it is reported (status["truncated"]
+# / "truncated_days") and that day's stored rows are then only upserted, never replaced.
+
+_CITY_BASE_FILTER = "session_country IS NOT NULL AND human_or_bot_session IN ('human', 'bot')"
 
 
-def fetch_shopify_daily_city_sessions_via_shopifyql(
-    shop_name: str,
-    api_version: str,
-    access_token: str,
-    start_date: str = None,
-    end_date: str = None,
-    status: Optional[Dict[str, Any]] = None,
-) -> List[Dict[str, Any]]:
-    """Fetch daily city sessions from ShopifyQL."""
-    if not shop_name or not access_token:
-        logger.warning(
-            "ShopifyQL daily city sessions fetch skipped: missing credentials"
-        )
-        return []
+def _city_date_clause(day: Optional[str]) -> str:
+    if not day:
+        return "DURING today"
+    next_day = (datetime.strptime(day, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
+    return f"SINCE {day} UNTIL {next_day}"
 
-    if start_date and end_date:
-        next_day = (
-            datetime.strptime(end_date, "%Y-%m-%d") + timedelta(days=1)
-        ).strftime("%Y-%m-%d")
-        date_clause = f"SINCE {start_date} UNTIL {next_day}"
+
+def _ql_string(value: str) -> str:
+    return "'" + str(value).replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+def _region_filter_clause(regions: List[Optional[str]]) -> str:
+    """WHERE fragment selecting these regions; None stands for rows without a region."""
+    named = [r for r in regions if r]
+    parts = []
+    if named:
+        parts.append(f"session_region IN ({', '.join(_ql_string(r) for r in named)})")
+    if any(not r for r in regions):
+        parts.append("session_region IS NULL")
+    if not parts:
+        return ""
+    return " AND (" + " OR ".join(parts) + ")"
+
+
+def _city_query(day: Optional[str], hourly: bool, region_clause: str = "") -> str:
+    if hourly:
+        show = "sessions, sessions_with_cart_additions, hour, day, session_city, session_region"
+        group = "day, hour, session_city, session_region"
+        order = "day ASC, hour ASC, sessions DESC"
     else:
-        date_clause = "DURING today"
-
-    shopify_ql = f"""
+        show = "sessions, sessions_with_cart_additions, day, session_city, session_region"
+        group = "day, session_city, session_region"
+        order = "day ASC, sessions DESC"
+    return f"""
     FROM sessions
-      SHOW sessions, sessions_with_cart_additions, day, session_city, session_region
-      WHERE session_country IS NOT NULL
-        AND human_or_bot_session IN ('human', 'bot')
-      GROUP BY day, session_city, session_region
-      {date_clause}
-      ORDER BY day ASC, sessions DESC
-      LIMIT 10000
+      SHOW {show}
+      WHERE {_CITY_BASE_FILTER}{region_clause}
+      GROUP BY {group}
+      {_city_date_clause(day)}
+      ORDER BY {order}
+      LIMIT {CITY_QUERY_ROW_LIMIT}
     VISUALIZE sessions, sessions_with_cart_additions TYPE list_with_dimension_values
     """
 
-    ql_flat = shopify_ql.replace("\n", " ").strip().replace('"', '\\"')
-    graphql_query = f'''
+
+def _regions_query(day: Optional[str]) -> str:
+    return f"""
+    FROM sessions
+      SHOW sessions, session_region
+      WHERE {_CITY_BASE_FILTER}
+      GROUP BY session_region
+      {_city_date_clause(day)}
+      ORDER BY sessions DESC
+      LIMIT {CITY_QUERY_ROW_LIMIT}
+    VISUALIZE sessions TYPE list_with_dimension_values
+    """
+
+
+class _CityQueryClient:
+    """One HTTP session for all of a fetch's ShopifyQL requests (recreated after a connection error)."""
+
+    def __init__(self, shop_name: str, access_token: str, label: str):
+        self.url = f"https://{shop_name}.myshopify.com/admin/api/2025-10/graphql.json"
+        self.headers = {"Content-Type": "application/json", "X-Shopify-Access-Token": access_token}
+        self.label = label
+        self.session = _make_shopifyql_session()
+
+    def close(self) -> None:
+        try:
+            self.session.close()
+        except Exception:
+            pass
+
+    def rows(self, shopify_ql: str, what: str) -> Optional[List[Dict[str, Any]]]:
+        """The query's rows, or None when it failed (logged)."""
+        ql_flat = shopify_ql.replace("\n", " ").strip().replace('"', '\\"')
+        graphql_query = f'''
     query {{
       shopifyqlQuery(query: "{ql_flat}") {{
         tableData {{
@@ -523,59 +572,156 @@ def fetch_shopify_daily_city_sessions_via_shopifyql(
       }}
     }}
     '''
-
-    payload = {"query": graphql_query}
-    shopifyql_api_version = "2025-10"
-    url = f"https://{shop_name}.myshopify.com/admin/api/{shopifyql_api_version}/graphql.json"
-    headers = {
-        "Content-Type": "application/json",
-        "X-Shopify-Access-Token": access_token,
-    }
-
-    session = _make_shopifyql_session()
-    try:
+        payload = {"query": graphql_query}
         resp = None
         for attempt in range(1, 4):
             try:
-                with timed(
-                    f"ShopifyQL daily city sessions fetch ({date_clause}) [attempt {attempt}/3]"
-                ):
-                    resp = session.post(
-                        url, headers=headers, data=json.dumps(payload), timeout=60
-                    )
+                with timed(f"ShopifyQL {self.label} fetch ({what}) [attempt {attempt}/3]"):
+                    resp = self.session.post(self.url, headers=self.headers, data=json.dumps(payload), timeout=60)
                 break
             except Exception as e:
                 logger.warning(f"⚠️ Attempt {attempt}/3 failed: {e}")
-                try:
-                    session.close()
-                except Exception:
-                    pass
-                session = _make_shopifyql_session()
+                self.close()
+                self.session = _make_shopifyql_session()
                 time.sleep(2**attempt)
 
         if not resp or resp.status_code != 200:
-            logger.error(
-                f"❌ ShopifyQL daily city sessions failed: {resp.status_code if resp else 'No response'}"
-            )
-            return []
-
+            logger.error(f"❌ ShopifyQL {self.label} failed ({what}): {resp.status_code if resp else 'No response'}")
+            return None
         body = resp.json()
         if body.get("errors"):
-            logger.error(f"❌ GraphQL errors: {json.dumps(body['errors'])}")
-            return []
-
+            logger.error(f"❌ GraphQL errors ({self.label}, {what}): {json.dumps(body['errors'])}")
+            return None
         ql_result = body.get("data", {}).get("shopifyqlQuery", {})
         if ql_result.get("parseErrors"):
-            logger.error(f"❌ Parse errors: {ql_result['parseErrors']}")
-            return []
-
+            logger.error(f"❌ Parse errors ({self.label}, {what}): {ql_result['parseErrors']}")
+            return None
         table_data = ql_result.get("tableData")
         if not table_data:
             return []
+        return _format_shopifyql_table(table_data)
 
-        rows = _format_shopifyql_table(table_data)
-        if status is not None:
-            status["truncated"] = len(rows) >= CITY_QUERY_ROW_LIMIT
+
+def _days_between(start_date: Optional[str], end_date: Optional[str]) -> List[Optional[str]]:
+    if not (start_date and end_date):
+        return [None]  # "DURING today"
+    day = datetime.strptime(start_date, "%Y-%m-%d").date()
+    last = datetime.strptime(end_date, "%Y-%m-%d").date()
+    days = []
+    while day <= last:
+        days.append(day.isoformat())
+        day += timedelta(days=1)
+    return days
+
+
+def _fetch_city_rows(
+    shop_name: str,
+    access_token: str,
+    start_date: Optional[str],
+    end_date: Optional[str],
+    hourly: bool,
+    status: Optional[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Every raw city row for the range: one request per day, split by region when a day reaches the limit."""
+    label = "hourly city sessions" if hourly else "daily city sessions"
+    client = _CityQueryClient(shop_name, access_token, label)
+    all_rows: List[Dict[str, Any]] = []
+    truncated_days: List[str] = []
+    truncated = False  # any day of the range may be missing rows
+    day_truncated = False  # the day being fetched may be missing rows
+
+    def split_regions(day: Optional[str], regions: List[Optional[str]]) -> Optional[List[Dict[str, Any]]]:
+        """Rows of a batch known to be too big: fetch its two halves."""
+        mid = len(regions) // 2
+        left = fetch_regions(day, regions[:mid])
+        if left is None:
+            return None
+        right = fetch_regions(day, regions[mid:])
+        if right is None:
+            return None
+        return left + right
+
+    def fetch_regions(day: Optional[str], regions: List[Optional[str]]) -> Optional[List[Dict[str, Any]]]:
+        """Rows of these regions; halves the batch while a reply reaches the limit."""
+        nonlocal day_truncated
+        rows = client.rows(_city_query(day, hourly, _region_filter_clause(regions)), f"{day or 'today'}, {len(regions)} region(s)")
+        if rows is None:
+            return None
+        if len(rows) < CITY_QUERY_ROW_LIMIT:
+            return rows
+        if len(regions) == 1:
+            day_truncated = True
+            logger.error(
+                f"❌ ShopifyQL {label}: region {regions[0]!r} alone has {CITY_QUERY_ROW_LIMIT}+ rows on {day or 'today'}; "
+                "some of its rows are missing"
+            )
+            return rows
+        return split_regions(day, regions)
+
+    try:
+        for day in _days_between(start_date, end_date):
+            day_truncated = False
+            rows = client.rows(_city_query(day, hourly), day or "today")
+            if rows is None:
+                continue  # that day keeps its stored rows (nothing of it is replaced); logged above
+            if len(rows) >= CITY_QUERY_ROW_LIMIT:
+                logger.info(
+                    f"ShopifyQL {label}: {day or 'today'} reached {CITY_QUERY_ROW_LIMIT} rows; fetching it by region"
+                )
+                region_rows = client.rows(_regions_query(day), f"{day or 'today'} regions")
+                regions: List[Optional[str]] = []
+                for r in region_rows or []:
+                    value = r.get("session_region")
+                    value = str(value).strip() if value not in (None, "") else None
+                    if value not in regions:
+                        regions.append(value)
+                # The whole day is already known to be too big, so go straight to its halves (one region: re-ask it).
+                if not regions:
+                    split = None
+                elif len(regions) == 1:
+                    split = fetch_regions(day, regions)
+                else:
+                    split = split_regions(day, regions)
+                if split is None:
+                    day_truncated = True
+                    logger.error(
+                        f"❌ ShopifyQL {label}: could not fetch {day or 'today'} by region; keeping the first "
+                        f"{CITY_QUERY_ROW_LIMIT} rows (some are missing)"
+                    )
+                else:
+                    rows = split
+                if day_truncated:
+                    truncated = True
+                    if day:
+                        truncated_days.append(day)
+            all_rows.extend(rows)
+    finally:
+        client.close()
+
+    if status is not None:
+        status["truncated"] = truncated
+        if truncated_days:
+            status["truncated_days"] = truncated_days
+    return all_rows
+
+
+def fetch_shopify_daily_city_sessions_via_shopifyql(
+    shop_name: str,
+    api_version: str,
+    access_token: str,
+    start_date: str = None,
+    end_date: str = None,
+    status: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """Fetch daily city sessions from ShopifyQL (every row: see _fetch_city_rows)."""
+    if not shop_name or not access_token:
+        logger.warning(
+            "ShopifyQL daily city sessions fetch skipped: missing credentials"
+        )
+        return []
+
+    try:
+        rows = _fetch_city_rows(shop_name, access_token, start_date, end_date, hourly=False, status=status)
         if not rows:
             return []
 
@@ -610,11 +756,6 @@ def fetch_shopify_daily_city_sessions_via_shopifyql(
     except Exception as e:
         logger.error(f"❌ ShopifyQL daily city sessions exception: {e}")
         return []
-    finally:
-        try:
-            session.close()
-        except Exception:
-            pass
 
 
 def fetch_shopify_hourly_city_sessions_via_shopifyql(
@@ -626,102 +767,15 @@ def fetch_shopify_hourly_city_sessions_via_shopifyql(
     end_date: str = None,
     status: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
-    """Fetch hourly city sessions from ShopifyQL."""
+    """Fetch hourly city sessions from ShopifyQL (every row: see _fetch_city_rows)."""
     if not shop_name or not access_token:
         logger.warning(
             "ShopifyQL hourly city sessions fetch skipped: missing credentials"
         )
         return []
 
-    if start_date and end_date:
-        next_day = (
-            datetime.strptime(end_date, "%Y-%m-%d") + timedelta(days=1)
-        ).strftime("%Y-%m-%d")
-        date_clause = f"SINCE {start_date} UNTIL {next_day}"
-    else:
-        date_clause = "DURING today"
-
-    shopify_ql = f"""
-    FROM sessions
-      SHOW sessions, sessions_with_cart_additions, hour, day, session_city, session_region
-      WHERE session_country IS NOT NULL
-        AND human_or_bot_session IN ('human', 'bot')
-      GROUP BY day, hour, session_city, session_region
-      {date_clause}
-      ORDER BY day ASC, hour ASC, sessions DESC
-      LIMIT 10000
-    VISUALIZE sessions, sessions_with_cart_additions TYPE list_with_dimension_values
-    """
-
-    ql_flat = shopify_ql.replace("\n", " ").strip().replace('"', '\\"')
-    graphql_query = f'''
-    query {{
-      shopifyqlQuery(query: "{ql_flat}") {{
-        tableData {{
-          rows
-          columns {{
-            name
-            dataType
-            displayName
-          }}
-        }}
-        parseErrors
-      }}
-    }}
-    '''
-
-    payload = {"query": graphql_query}
-    shopifyql_api_version = "2025-10"
-    url = f"https://{shop_name}.myshopify.com/admin/api/{shopifyql_api_version}/graphql.json"
-    headers = {
-        "Content-Type": "application/json",
-        "X-Shopify-Access-Token": access_token,
-    }
-
-    session = _make_shopifyql_session()
     try:
-        resp = None
-        for attempt in range(1, 4):
-            try:
-                with timed(
-                    f"ShopifyQL hourly city sessions fetch ({date_clause}) [attempt {attempt}/3]"
-                ):
-                    resp = session.post(
-                        url, headers=headers, data=json.dumps(payload), timeout=60
-                    )
-                break
-            except Exception as e:
-                logger.warning(f"⚠️ Attempt {attempt}/3 failed: {e}")
-                try:
-                    session.close()
-                except Exception:
-                    pass
-                session = _make_shopifyql_session()
-                time.sleep(2**attempt)
-
-        if not resp or resp.status_code != 200:
-            logger.error(
-                f"❌ ShopifyQL hourly city sessions failed: {resp.status_code if resp else 'No response'}"
-            )
-            return []
-
-        body = resp.json()
-        if body.get("errors"):
-            logger.error(f"❌ GraphQL errors: {json.dumps(body['errors'])}")
-            return []
-
-        ql_result = body.get("data", {}).get("shopifyqlQuery", {})
-        if ql_result.get("parseErrors"):
-            logger.error(f"❌ Parse errors: {ql_result['parseErrors']}")
-            return []
-
-        table_data = ql_result.get("tableData")
-        if not table_data:
-            return []
-
-        rows = _format_shopifyql_table(table_data)
-        if status is not None:
-            status["truncated"] = len(rows) >= CITY_QUERY_ROW_LIMIT
+        rows = _fetch_city_rows(shop_name, access_token, start_date, end_date, hourly=True, status=status)
         if not rows:
             return []
 
@@ -769,11 +823,6 @@ def fetch_shopify_hourly_city_sessions_via_shopifyql(
     except Exception as e:
         logger.error(f"❌ ShopifyQL hourly city sessions exception: {e}")
         return []
-    finally:
-        try:
-            session.close()
-        except Exception:
-            pass
 
 
 def update_hourly_sessions_summary_from_shopifyql(
@@ -841,6 +890,7 @@ def update_hourly_sessions_summary_from_shopifyql(
 
 
 def _do_upsert_hourly_sessions_shopify(results, cursor, connection, brand_name):
+    revive_connection(connection)  # this write follows a ShopifyQL call that may have left it idle for minutes
     for r in results:
         # 1. Update hourly_sessions_summary_shopify (Shopify Truth)
         # We also update the main number_of_sessions/atc columns as they represent the shopify truth
@@ -952,8 +1002,10 @@ def update_daily_city_sessions_summary_from_shopifyql(
     connection=None,
     start_date: Optional[date] = None,
     end_date: Optional[date] = None,
+    problems: Optional[List[str]] = None,
 ) -> Set[str]:
-    """Update daily city session source table from ShopifyQL."""
+    """Update daily city session source table from ShopifyQL. A fetch that may still be missing rows is appended
+    to `problems` (the brand's run errors)."""
     today_dt = datetime.now(tz).date()
     start_dt = start_date or (today_dt - timedelta(days=2))
     end_dt = end_date or today_dt
@@ -974,6 +1026,7 @@ def update_daily_city_sessions_summary_from_shopifyql(
         status=status,
     )
 
+    _report_incomplete(status, "daily", problems)
     if not results:
         return set()
 
@@ -1012,35 +1065,69 @@ def _in_requested_range(day: str, start_dt: date, end_dt: date) -> bool:
     return start_dt.isoformat() <= str(day) <= end_dt.isoformat()
 
 
-def _warn_truncated(brand_name: str, kind: str) -> None:
+def _warn_truncated(brand_name: str, kind: str, days=None) -> None:
+    where = f" for {', '.join(days)}" if days else ""
     logger.warning(
-        f"⚠️ [{brand_name}] {kind} city sessions response hit the {CITY_QUERY_ROW_LIMIT}-row limit; "
-        "existing rows are NOT replaced this time (upsert only). Fetch a shorter range."
+        f"⚠️ [{brand_name}] {kind} city sessions are incomplete{where} even after splitting by region; "
+        "existing rows of those days are NOT replaced this time (upsert only)."
     )
+
+
+def _report_incomplete(status, kind: str, problems: Optional[List[str]]) -> None:
+    if problems is not None and status.get("truncated"):
+        days = status.get("truncated_days")
+        problems.append(
+            f"{kind} city sessions incomplete{' for ' + ', '.join(days) if days else ''} "
+            f"(a single region has {CITY_QUERY_ROW_LIMIT}+ rows, or the split by region failed)"
+        )
+
+
+def _truncated_days(status) -> Optional[Set[str]]:
+    """Days whose fetch may be missing rows: a set (possibly empty), or None meaning "all of them" (a truncated
+    response that does not say which days)."""
+    if not status.get("truncated"):
+        return set()
+    days = status.get("truncated_days")
+    return set(days) if days else None
 
 
 def _replaceable_dates(results, start_dt, end_dt, status, brand_name) -> List[str]:
     """Dates whose existing daily rows may be replaced by this response: those it contains, inside the requested
-    range. None of them when the response may be truncated."""
-    if status.get("truncated"):
+    range, except days whose fetch may be incomplete."""
+    skip = _truncated_days(status)
+    if skip is None:
         _warn_truncated(brand_name, "daily")
         return []
-    return sorted({str(r["date"]) for r in results if _in_requested_range(r["date"], start_dt, end_dt)})
+    if skip:
+        _warn_truncated(brand_name, "daily", sorted(skip))
+    return sorted(
+        {str(r["date"]) for r in results if _in_requested_range(r["date"], start_dt, end_dt) and str(r["date"]) not in skip}
+    )
 
 
 def _replaceable_hours(results, start_dt, end_dt, status, brand_name) -> List[Tuple[str, int]]:
     """(date, hour) pairs that may be replaced. Hour by hour, so a timezone difference at a day edge can never wipe a
-    whole day that was only partly in the response."""
-    if status.get("truncated"):
+    whole day that was only partly in the response; days whose fetch may be incomplete are never replaced."""
+    skip = _truncated_days(status)
+    if skip is None:
         _warn_truncated(brand_name, "hourly")
         return []
-    return sorted({(str(r["date"]), int(r["hour"])) for r in results if _in_requested_range(r["date"], start_dt, end_dt)})
+    if skip:
+        _warn_truncated(brand_name, "hourly", sorted(skip))
+    return sorted(
+        {
+            (str(r["date"]), int(r["hour"]))
+            for r in results
+            if _in_requested_range(r["date"], start_dt, end_dt) and str(r["date"]) not in skip
+        }
+    )
 
 
 def _do_upsert_daily_city_sessions_shopify(results, cursor, connection, brand_name, replace_dates=()) -> bool:
     """Replace the rows of `replace_dates` and upsert `results`, in one transaction. With state in the key a plain
     upsert would leave rows written before (state 'Unknown', or a state a city no longer reports) beside the new ones
     and double count them. Returns False (nothing written) when the table lacks `state`."""
+    revive_connection(connection)  # this write follows a ShopifyQL call that may have left it idle for minutes
     cursor.execute(
         """
         CREATE TABLE IF NOT EXISTS daily_city_sessions_summary_shopify (
@@ -1089,8 +1176,10 @@ def update_hourly_city_sessions_summary_from_shopifyql(
     connection=None,
     start_date: Optional[date] = None,
     end_date: Optional[date] = None,
+    problems: Optional[List[str]] = None,
 ) -> Set[str]:
-    """Update hourly city session source table from ShopifyQL."""
+    """Update hourly city session source table from ShopifyQL. A fetch that may still be missing rows is appended
+    to `problems` (the brand's run errors)."""
     today_dt = datetime.now(tz).date()
     start_dt = start_date or (today_dt - timedelta(days=1))
     end_dt = end_date or today_dt
@@ -1112,6 +1201,7 @@ def update_hourly_city_sessions_summary_from_shopifyql(
         status=status,
     )
 
+    _report_incomplete(status, "hourly", problems)
     if not results:
         return set()
 
@@ -1137,6 +1227,7 @@ def update_hourly_city_sessions_summary_from_shopifyql(
 
 def _do_upsert_hourly_city_sessions_shopify(results, cursor, connection, brand_name, replace_hours=()) -> bool:
     """Hourly counterpart of _do_upsert_daily_city_sessions_shopify; replaces per (date, hour)."""
+    revive_connection(connection)  # this write follows a ShopifyQL call that may have left it idle for minutes
     cursor.execute(
         """
         CREATE TABLE IF NOT EXISTS hourly_city_sessions_summary_shopify (
@@ -1259,6 +1350,7 @@ def update_sessions_summary_from_shopifyql(
 
 
 def _do_upsert_sessions_from_shopifyql(results, cursor, connection, brand_name):
+    revive_connection(connection)  # this write follows a ShopifyQL call that may have left it idle for minutes
     normalized_results = [r for r in results if isinstance(r, dict)]
     if len(normalized_results) != len(results):
         logger.warning(

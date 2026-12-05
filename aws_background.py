@@ -768,8 +768,8 @@ def _build_db_config(
         "password": db_password,
         "database": db_name,
         "connection_timeout": int(os.environ.get("DB_CONNECT_TIMEOUT_S", "10")),
-        "read_timeout": int(os.environ.get("DB_READ_TIMEOUT_S", "120")),
-        "write_timeout": int(os.environ.get("DB_WRITE_TIMEOUT_S", "120")),
+        "read_timeout": int(os.environ.get("DB_READ_TIMEOUT_S", "300")),
+        "write_timeout": int(os.environ.get("DB_WRITE_TIMEOUT_S", "300")),
         # mysql-connector's default C extension (_mysql_connector) has a known
         # thread-safety bug opening concurrent SSL connections: it can crash
         # the whole process natively (no Python traceback, no exception to
@@ -825,8 +825,8 @@ def _create_sqlalchemy_engine_for_brand(
 ) -> Any:
     connect_args = {
         "connection_timeout": db_config.get("connection_timeout", 10),
-        "read_timeout": db_config.get("read_timeout", 120),
-        "write_timeout": db_config.get("write_timeout", 120),
+        "read_timeout": db_config.get("read_timeout", 300),
+        "write_timeout": db_config.get("write_timeout", 300),
         # Same C-extension thread-safety issue as BrandConnectionPool's raw
         # mysql.connector connections (see _build_db_config) - this engine is
         # also the mysqlconnector dialect, so it needs the same fix.

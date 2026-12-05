@@ -11,11 +11,14 @@ import re
 from datetime import date, datetime
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-from pymongo import MongoClient
+from pymongo import MongoClient  # noqa: F401 (kept: re-exported names)
+
+from pipeline.mongo_util import make_mongo_client, mongo_query_max_time_ms
 
 from pipeline.state import IST, logger
 from pipeline.db import (
     get_db_cursor,
+    revive_connection,
     executemany_chunked,
     ensure_pipeline_metadata_table,
     get_pipeline_metadata_timestamp,
@@ -32,7 +35,7 @@ def _resolve_speed_mongo_test_results_collection():
     if not SPEED_MONGO_URI:
         raise ValueError("SPEED_MONGO_URI is not configured")
 
-    client = MongoClient(SPEED_MONGO_URI, tz_aware=True)
+    client = make_mongo_client(SPEED_MONGO_URI, tz_aware=True)
     return client, client["pagespeed_brands"]["test_results"]
 
 
@@ -529,7 +532,7 @@ def fetch_web_vitals_documents_from_mongo(
 
     try:
         client, collection = _resolve_speed_mongo_test_results_collection()
-        cursor = collection.find(query).sort("created_at", 1)
+        cursor = collection.find(query).sort("created_at", 1).max_time_ms(mongo_query_max_time_ms())
         for doc in cursor:
             row = _coerce_web_vitals_row(doc, brand_name)
             if row is None:
@@ -555,6 +558,7 @@ def _do_upsert_web_vitals_summary(
 ) -> Tuple[int, Optional[datetime]]:
     if not rows:
         return 0, None
+    revive_connection(connection)  # follows the Mongo read, which may have left it idle
 
     sql = """
         INSERT INTO web_vitals_summary (

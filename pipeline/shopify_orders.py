@@ -36,6 +36,7 @@ from pipeline.state import (
 from pipeline.db import get_db_cursor, executemany_chunked, timed
 from pipeline.payment_mode import brand_uses_unmapped_bucket, classify_payment_mode
 from pipeline.landing_path import pick_landing_path
+from pipeline.run_deadline import BrandRunTimeout, check_deadline
 from pipeline.shopifyql_sessions import _format_shopifyql_table, _make_shopifyql_session
 
 # aws_background still owns extract_bundle_item_columns_from_props (misc_utils),
@@ -54,6 +55,29 @@ import aws_background
 class OrderFetchIncomplete(RuntimeError):
     """A strict Shopify order fetch ended before the last page (HTTP error or exception). Raised only when the
     caller asked for strict=True (backfill windows), so a partial result is never mistaken for a complete one."""
+
+
+DEFAULT_SHOPIFY_429_MAX_RETRIES = 10
+
+
+def shopify_429_max_retries() -> int:
+    """SHOPIFY_429_MAX_RETRIES (default 10): consecutive 429 replies tolerated before the fetch is given up."""
+    try:
+        return max(1, int(os.environ.get("SHOPIFY_429_MAX_RETRIES", DEFAULT_SHOPIFY_429_MAX_RETRIES)))
+    except ValueError:
+        return DEFAULT_SHOPIFY_429_MAX_RETRIES
+
+
+def parse_retry_after(raw: Optional[str], default: float = 2.0) -> float:
+    """Shopify sends Retry-After as a decimal ("2.0"); int("2.0") used to raise and drop the whole fetch. Missing or
+    unreadable means `default`; the wait is kept between 1 and 60 seconds."""
+    try:
+        value = float(str(raw).strip()) if raw not in (None, "") else default
+    except (TypeError, ValueError):
+        value = default
+    if value != value:  # NaN
+        value = default
+    return min(60.0, max(1.0, value))
 
 
 async def fetch_orders_async(
@@ -107,15 +131,32 @@ async def fetch_orders_async(
     connector = aiohttp.TCPConnector(limit=10, limit_per_host=5)
     timeout = aiohttp.ClientTimeout(total=300)
 
+    max_429 = shopify_429_max_retries()
+    consecutive_429 = 0
+
     async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
         while url:
             try:
                 async with session.get(url, headers=headers) as response:
                     if response.status == 429:
-                        retry_after = int(response.headers.get("Retry-After", 2))
-                        logger.warning(f"Rate limited, waiting {retry_after}s")
-                        await asyncio.sleep(retry_after)
+                        consecutive_429 += 1
+                        if consecutive_429 > max_429:
+                            message = (
+                                f"rate limited too long: Shopify returned 429 {consecutive_429} times in a row "
+                                f"after {len(order_list)} order(s)"
+                            )
+                            logger.error(f"Error fetching orders: {message}")
+                            if status is not None:
+                                status["complete"] = False
+                            if strict:
+                                raise OrderFetchIncomplete(message)
+                            break
+                        wait_s = parse_retry_after(response.headers.get("Retry-After"))
+                        logger.warning(f"Rate limited (attempt {consecutive_429}/{max_429}), waiting {wait_s:g}s")
+                        check_deadline("waiting on a Shopify rate limit")
+                        await asyncio.sleep(wait_s)
                         continue
+                    consecutive_429 = 0
 
                     if response.status != 200:
                         logger.error(f"Failed to fetch data: {response.status}")
@@ -144,7 +185,7 @@ async def fetch_orders_async(
                                 break
 
                     await asyncio.sleep(0.5)
-            except OrderFetchIncomplete:
+            except (OrderFetchIncomplete, BrandRunTimeout):
                 raise
             except Exception as e:
                 logger.error(f"Error fetching orders: {e}")

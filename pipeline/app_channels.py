@@ -9,15 +9,17 @@ the dashboard's Channel filter then shows numbers. During every order run this m
   2. looks up the name of every order app ID missing from it (Shopify Admin GraphQL `order.app.name`; the REST orders
      the pipeline fetches carry only `app_id`), one aliased query per window,
   3. saves the new entries to the brand's `pipelinecreds` document in Mongo (only missing keys are added, existing
-     names are never changed; compare-and-set so a concurrent dashboard edit is not overwritten),
-  4. renames rows already stored with the bare ID, returning their dates so the summaries get rebuilt.
+     names are never changed; compare-and-set so a concurrent dashboard edit is not overwritten).
+
+Orders already stored with the bare ID are NOT renamed: only orders loaded after a channel is learned get its name.
 """
 
 import json
 import os
 import re
-from typing import Dict, Iterable, Optional, Set, Tuple
+from typing import Dict, Iterable, Optional, Tuple
 
+from pipeline.mongo_util import mongo_query_max_time_ms
 from pipeline.state import http_session, logger
 
 APP_CHANNEL_SYNC = os.environ.get("APP_CHANNEL_SYNC", "true").strip().lower() == "true"
@@ -33,7 +35,6 @@ except ValueError:
 
 GRAPHQL_API_VERSION = "2026-01"
 SAVE_ATTEMPTS = 3
-ORDER_TABLES = ("shopify_orders", "shopify_orders_update")
 
 _TRAILING_COMMA = re.compile(r",\s*([}\]])")
 _warned_no_mongo = False
@@ -158,9 +159,9 @@ def _mapping_collection():
             )
             _warned_no_mongo = True
         return None, None
-    from pymongo import MongoClient
+    from pipeline.mongo_util import make_mongo_client
 
-    client = MongoClient(APP_ID_MAPPING_MONGO_URI, serverSelectionTimeoutMS=10000)
+    client = make_mongo_client(APP_ID_MAPPING_MONGO_URI)
     return client, client[APP_ID_MAPPING_MONGO_DB][APP_ID_MAPPING_MONGO_COLLECTION]
 
 
@@ -181,7 +182,7 @@ def save_app_id_mapping(
             return False
     try:
         for _ in range(SAVE_ATTEMPTS):
-            doc = collection.find_one({"brand_id": brand_index}, {"app_id_mapping": 1})
+            doc = collection.find_one({"brand_id": brand_index}, {"app_id_mapping": 1}, max_time_ms=mongo_query_max_time_ms())
             if doc is None:
                 logger.error(f"[{brand_name}] no pipelinecreds document for brand_id={brand_index}; mapping not saved")
                 return False
@@ -221,32 +222,3 @@ def save_app_id_mapping(
     finally:
         if client is not None:
             client.close()
-
-
-# ---------------------------
-# Rows already stored with the bare ID
-# ---------------------------
-def rename_rows_with_bare_ids(cursor, connection, learned: Dict[str, str], brand_name: Optional[str] = None) -> Set[str]:
-    """Sets order_app_name for rows that still hold the bare app ID (name == ID), in both order tables. Returns the
-    created dates touched, so their summaries (sales_summary matches channel names) get rebuilt."""
-    dates: Set[str] = set()
-    renamed = 0
-    for app_id, name in learned.items():
-        for table in ORDER_TABLES:
-            cursor.execute(
-                f"SELECT DISTINCT created_date FROM {table} WHERE order_app_id = %s AND order_app_name = %s",
-                (app_id, app_id),
-            )
-            for row in cursor.fetchall() or []:
-                value = row.get("created_date") if isinstance(row, dict) else row[0]
-                if value:
-                    dates.add(value.isoformat() if hasattr(value, "isoformat") else str(value))
-            cursor.execute(
-                f"UPDATE {table} SET order_app_name = %s WHERE order_app_id = %s AND order_app_name = %s",
-                (name, app_id, app_id),
-            )
-            renamed += cursor.rowcount or 0
-    connection.commit()
-    if renamed:
-        logger.info(f"[{brand_name}] renamed {renamed} order row(s) from bare app IDs to channel names ({len(dates)} date(s))")
-    return dates

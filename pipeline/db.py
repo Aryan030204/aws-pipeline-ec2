@@ -512,12 +512,12 @@ def _open_mysql_connection_once(
     return cnx
 
 
-@contextmanager
-def get_db_connection(
+def _acquire_connection(
     brand_index: int,
     attempts: int = DB_RETRY_ATTEMPTS,
     sleep_s: float = DB_RETRY_BASE_DELAY_S,
 ):
+    """Opens (or takes from the brand's pool) one connection, with retries and the SSL fallback."""
     config = brand_db_configs.get(brand_index)
     if not config:
         raise ValueError(f"No database config for brand {brand_index}")
@@ -591,20 +591,170 @@ def get_db_connection(
         raise last_err or mysql.connector.Error(
             f"Failed opening database connection for brand {brand_index}"
         )
+    return cnx
 
+
+def _log_discarded(brand_name: str, brand_index: int, e: BaseException) -> None:
+    logger.warning(
+        "DB_CONNECTION_DISCARDED brand=%s brand_index=%s thread=%s error=%s: %s",
+        brand_name,
+        brand_index,
+        threading.current_thread().name,
+        type(e).__name__,
+        e,
+    )
+
+
+def _close_for_good(cnx, brand_name: str, brand_index: int, failed: bool, keep_in_pool: bool) -> None:
+    """Ends one connection's life: back to the pool (keep_in_pool, clean block) or truly closed."""
+    try:
+        if not failed:
+            try:
+                if cnx.in_transaction:
+                    cnx.rollback()
+            except Exception:
+                pass
+        if isinstance(cnx, _PooledConnectionHandle) and (failed or not keep_in_pool):
+            # Never hand a connection from a failed block back to the pool (see discard()); a brand run's
+            # connections are never pooled either - they are dropped when the run ends.
+            cnx.discard()
+        else:
+            cnx.close()
+    finally:
+        _metric_dec("active_connector_connections")
+        logger.info(
+            "DB_CONNECTION_CLOSED brand=%s brand_index=%s pipeline=orders_etl job_id=%s thread=%s",
+            brand_name,
+            brand_index,
+            getattr(_db_context, "job_id", None),
+            threading.current_thread().name,
+        )
+
+
+class _BrandRunConnection:
+    """The ONE connection a brand run uses (see brand_run_connection). Opened when first needed, checked with a real
+    SELECT 1 every time a block takes it (a connection the NLB dropped while the run waited on Shopify is replaced,
+    not used), replaced after a failed block, and truly closed when the run ends."""
+
+    def __init__(self, brand_index: int):
+        self.brand_index = brand_index
+        self.brand_name = os.environ.get(f"BRAND_NAME_{brand_index}", f"Brand_{brand_index}")
+        self.cnx = None
+        self.in_use = False
+
+    def drop(self, failed: bool) -> None:
+        cnx, self.cnx = self.cnx, None
+        if cnx is not None:
+            _close_for_good(cnx, self.brand_name, self.brand_index, failed=failed, keep_in_pool=False)
+
+    def take(self, attempts: int, sleep_s: float):
+        if self.cnx is not None and not _connection_is_in_step(self.cnx):
+            logger.warning(
+                "DB_CONNECTION_REPLACED brand=%s brand_index=%s thread=%s: the brand run's connection failed its "
+                "health check (dropped while idle, or left out of step); opening a new one",
+                self.brand_name,
+                self.brand_index,
+                threading.current_thread().name,
+            )
+            self.drop(failed=True)
+        if self.cnx is None:
+            self.cnx = _acquire_connection(self.brand_index, attempts, sleep_s)
+        return self.cnx
+
+    def tidy(self) -> None:
+        """After a clean block: nothing left open for the next block (transaction, unread rows)."""
+        cnx = self.cnx
+        if cnx is None:
+            return
+        try:
+            if cnx.in_transaction:
+                cnx.rollback()
+            if cnx.unread_result:
+                cnx.consume_results()
+        except Exception:
+            self.drop(failed=True)
+
+
+@contextmanager
+def brand_run_connection(brand_index: int):
+    """One DB connection per brand run: opened when the brand's turn comes (on first use), shared by every
+    get_db_connection/get_db_cursor block of this brand in this thread, and dropped when the run ends - nothing is
+    kept open between runs. The brand's SQLAlchemy pool is emptied at the end too, for the same reason."""
+    previous = getattr(_db_context, "brand_run", None)
+    run = _BrandRunConnection(brand_index)
+    _db_context.brand_run = run
+    try:
+        yield run
+    finally:
+        _db_context.brand_run = previous
+        run.drop(failed=False)
+        engine = sqlalchemy_engines.get(brand_index)
+        if engine is not None:
+            try:
+                engine.dispose()
+            except Exception as e:
+                logger.warning("Could not empty the SQLAlchemy pool for brand_index=%s: %s", brand_index, e)
+
+
+def revive_connection(connection) -> None:
+    """For code that holds one block open across a long external call (a Shopify fetch, a ShopifyQL query): call it
+    right before the next database statement. A connection that is still fine is left alone; one the NLB dropped while
+    idle is reconnected in place (same object, so the block's cursors keep working). A connection that is busy
+    (unread rows / more results pending) is in use and therefore alive, so it is not touched."""
+    if connection is None or not callable(getattr(connection, "reconnect", None)):
+        return
+    try:
+        if getattr(connection, "unread_result", False) or getattr(connection, "have_next_result", False):
+            return
+    except Exception:
+        return
+    if _connection_is_in_step(connection):
+        return
+    logger.warning(
+        "DB_CONNECTION_REVIVED thread=%s: the connection was dropped while waiting on an external call; reconnecting",
+        threading.current_thread().name,
+    )
+    connection.reconnect(attempts=2, delay=1)
+
+
+@contextmanager
+def get_db_connection(
+    brand_index: int,
+    attempts: int = DB_RETRY_ATTEMPTS,
+    sleep_s: float = DB_RETRY_BASE_DELAY_S,
+):
+    if brand_index not in brand_db_configs:
+        raise ValueError(f"No database config for brand {brand_index}")
+    brand_name = os.environ.get(f"BRAND_NAME_{brand_index}", f"Brand_{brand_index}")
+
+    run = getattr(_db_context, "brand_run", None)
+    in_brand_run = run is not None and run.brand_index == brand_index
+    if in_brand_run and not run.in_use:
+        # The outermost block of a brand run: use the run's one connection.
+        cnx = run.take(attempts, sleep_s)
+        run.in_use = True
+        try:
+            yield cnx
+        except Exception as e:
+            _log_discarded(brand_name, brand_index, e)
+            run.drop(failed=True)
+            raise
+        else:
+            run.tidy()
+        finally:
+            run.in_use = False
+        return
+
+    # Outside a brand run (preflight, workers, scripts): the pool, as before. A block nested inside a brand run's
+    # block gets its own connection (two cursors on one connection is what raises "Unread result found"), closed at
+    # the end of the block rather than pooled.
+    cnx = _acquire_connection(brand_index, attempts, sleep_s)
     failed = False
     try:
         yield cnx
     except Exception as e:
         failed = True
-        logger.warning(
-            "DB_CONNECTION_DISCARDED brand=%s brand_index=%s thread=%s error=%s: %s",
-            brand_name,
-            brand_index,
-            threading.current_thread().name,
-            type(e).__name__,
-            e,
-        )
+        _log_discarded(brand_name, brand_index, e)
         try:
             if cnx.in_transaction:
                 cnx.rollback()
@@ -612,27 +762,7 @@ def get_db_connection(
             pass
         raise
     finally:
-        try:
-            if not failed:
-                try:
-                    if cnx.in_transaction:
-                        cnx.rollback()
-                except Exception:
-                    pass
-            if failed and isinstance(cnx, _PooledConnectionHandle):
-                # Never hand a connection from a failed block back to the pool (see discard()).
-                cnx.discard()
-            else:
-                cnx.close()
-        finally:
-            _metric_dec("active_connector_connections")
-            logger.info(
-                "DB_CONNECTION_CLOSED brand=%s brand_index=%s pipeline=orders_etl job_id=%s thread=%s",
-                brand_name,
-                brand_index,
-                getattr(_db_context, "job_id", None),
-                threading.current_thread().name,
-            )
+        _close_for_good(cnx, brand_name, brand_index, failed=failed, keep_in_pool=not in_brand_run)
 
 
 @contextmanager

@@ -21,7 +21,9 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
 
-from pymongo import MongoClient
+from pymongo import MongoClient  # noqa: F401 (kept: re-exported names)
+
+from pipeline.mongo_util import make_mongo_client
 
 from pipeline.state import IST, logger
 from pipeline.db import get_db_cursor
@@ -102,7 +104,7 @@ def _resolve_mongo_sessions_collection():
     if not aws_background.MONGO_URI:
         raise ValueError("MONGO_URI is not configured")
 
-    client = MongoClient(aws_background.MONGO_URI, tz_aware=True)
+    client = make_mongo_client(aws_background.MONGO_URI, tz_aware=True)
     return client, client["alerts"]["sessions"]
 
 

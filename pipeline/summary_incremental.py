@@ -9,12 +9,13 @@ up to date.
 
 import traceback
 from datetime import date, datetime
-from typing import Iterable, Optional
+from typing import Iterable, List, NamedTuple, Optional
 from zoneinfo import ZoneInfo
 
 from pipeline.state import IST, logger, brand_id_from_config
 from pipeline.db import autocommit_session, get_db_cursor, timed
 from pipeline.region import normalized_state_sql_expr
+from pipeline.run_deadline import BrandRunTimeout, check_deadline
 from pipeline.schema_migrations import city_tables_have_state, ensure_summary_tables
 from pipeline.payment_mode import (
     brand_uses_unmapped_bucket,
@@ -1747,6 +1748,24 @@ def push_web_vitals_metrics_to_qstash(
         logger.error(f"❌ Failed to publish web vitals QStash event for {brand_name}: {e}")
 
 
+RTO_SUMMARY_NAME = "rto_summary"
+
+
+class SummaryRunResult(NamedTuple):
+    """Names of the summaries that failed (empty = all rebuilt). RTO_SUMMARY_NAME covers the 'rto' date set; every
+    other name covers the standard date set."""
+
+    failed: List[str]
+
+    @property
+    def standard_failed(self) -> bool:
+        return any(name != RTO_SUMMARY_NAME for name in self.failed)
+
+    @property
+    def rto_failed(self) -> bool:
+        return RTO_SUMMARY_NAME in self.failed or "ensure_summary_tables" in self.failed
+
+
 def execute_summary_queries_incremental(
     brand_index: int,
     brand_name: str,
@@ -1764,7 +1783,7 @@ def execute_summary_queries_incremental(
     rto_dates_set = {d for d in (rto_target_dates or []) if d}
     if not dates_set and not rto_dates_set:
         logger.info(f"✔️ No dates to update summaries for {brand_name}")
-        return
+        return SummaryRunResult([])
 
     ordered = sorted(dates_set)
     rto_ordered = sorted(rto_dates_set)
@@ -1777,67 +1796,53 @@ def execute_summary_queries_incremental(
     else:
         range_label = "0 dates"
 
-    try:
-        # autocommit_session resets autocommit=0 on exit: the connection goes back to the pool, and a leaked
-        # autocommit=1 makes every later user of it pay a redo fsync per statement.
-        with get_db_cursor(brand_index, dictionary=False) as (cursor, connection), \
-                autocommit_session(cursor):
-            logger.info(f"📊 Updating summaries for {brand_name}: {range_label}")
+    logger.info(f"📊 Updating summaries for {brand_name}: {range_label}")
+    failed: List[str] = []
 
-            # Ensure all tables exist (once per brand per process)
-            ensure_summary_tables(cursor, connection, brand_index=brand_index)
+    def run_summary(name: str, fn, *args) -> None:
+        """One summary in its own block: a failure is logged and recorded, and the next summary still runs (on a
+        fresh connection if this one broke - see pipeline/db.py). A brand-run time limit is NOT swallowed."""
+        check_deadline(f"summary {name}")
+        try:
+            # autocommit_session resets autocommit=0 on exit, so a leaked autocommit=1 never reaches a later user
+            # of the connection (it would pay a redo fsync per statement).
+            with get_db_cursor(brand_index, dictionary=False) as (cursor, connection), \
+                    autocommit_session(cursor):
+                fn(cursor, connection, *args)
+        except BrandRunTimeout:
+            raise
+        except Exception as e:
+            failed.append(name)
+            logger.error(f"❌ [{brand_name}] summary {name} failed: {e}")
+            traceback.print_exc()
 
-            # Update each summary incrementally
-            if dates_set:
-                update_sales_summary_incremental(
-                    cursor, connection, brand_index, brand_name, dates_set
-                )
-                update_order_summary_incremental(
-                    cursor, connection, brand_index, brand_name, dates_set
-                )
-                update_discount_summary_incremental(
-                    cursor, connection, brand_index, brand_name, dates_set
-                )
-                update_gross_summary_incremental(
-                    cursor, connection, brand_name, dates_set
-                )
-                update_hour_wise_sales_incremental(
-                    cursor, connection, brand_name, dates_set
-                )
-                update_daily_citywise_summary_incremental(
-                    cursor, connection, brand_name, dates_set
-                )
-                update_hourly_citywise_summary_incremental(
-                    cursor, connection, brand_name, dates_set
-                )
-                update_dashboard_discount_daily_incremental(
-                    cursor, connection, brand_name, dates_set
-                )
-                update_dashboard_discount_hourly_incremental(
-                    cursor, connection, brand_name, dates_set
-                )
-                update_dashboard_discount_payment_daily_incremental(
-                    cursor, connection, brand_name, dates_set
-                )
-                update_dashboard_discount_payment_hourly_incremental(
-                    cursor, connection, brand_name, dates_set
-                )
-                update_overall_summary_incremental(
-                    brand_index, cursor, connection, brand_key, brand_name, dates_set
-                )
-                update_shopify_orders_utm_daily_incremental(
-                    cursor, connection, brand_name, dates_set
-                )
+    # Ensure all tables exist (once per brand per process)
+    run_summary("ensure_summary_tables", lambda c, conn: ensure_summary_tables(c, conn, brand_index=brand_index))
 
-            update_rto_summary_incremental(
-                cursor, connection, brand_index, brand_name, rto_dates_set or dates_set
-            )
+    if dates_set:
+        run_summary("sales_summary", lambda c, conn: update_sales_summary_incremental(c, conn, brand_index, brand_name, dates_set))
+        run_summary("order_summary", lambda c, conn: update_order_summary_incremental(c, conn, brand_index, brand_name, dates_set))
+        run_summary("discount_summary", lambda c, conn: update_discount_summary_incremental(c, conn, brand_index, brand_name, dates_set))
+        run_summary("gross_summary", lambda c, conn: update_gross_summary_incremental(c, conn, brand_name, dates_set))
+        run_summary("hour_wise_sales", lambda c, conn: update_hour_wise_sales_incremental(c, conn, brand_name, dates_set))
+        run_summary("daily_citywise_summary", lambda c, conn: update_daily_citywise_summary_incremental(c, conn, brand_name, dates_set))
+        run_summary("hourly_citywise_summary", lambda c, conn: update_hourly_citywise_summary_incremental(c, conn, brand_name, dates_set))
+        run_summary("dashboard_discount_daily", lambda c, conn: update_dashboard_discount_daily_incremental(c, conn, brand_name, dates_set))
+        run_summary("dashboard_discount_hourly", lambda c, conn: update_dashboard_discount_hourly_incremental(c, conn, brand_name, dates_set))
+        run_summary("dashboard_discount_payment_daily", lambda c, conn: update_dashboard_discount_payment_daily_incremental(c, conn, brand_name, dates_set))
+        run_summary("dashboard_discount_payment_hourly", lambda c, conn: update_dashboard_discount_payment_hourly_incremental(c, conn, brand_name, dates_set))
+        run_summary("overall_summary", lambda c, conn: update_overall_summary_incremental(brand_index, c, conn, brand_key, brand_name, dates_set))
+        run_summary("shopify_orders_utm_daily", lambda c, conn: update_shopify_orders_utm_daily_incremental(c, conn, brand_name, dates_set))
 
-            logger.info(
-                f"✅ Incremental summaries updated for {brand_name} ({range_label})"
-            )
+    run_summary(RTO_SUMMARY_NAME, lambda c, conn: update_rto_summary_incremental(c, conn, brand_index, brand_name, rto_dates_set or dates_set))
 
-        # Now that overall_summary is updated, publish events via QStash
+    if failed:
+        logger.error(f"❌ [{brand_name}] {len(failed)} summary rebuild(s) failed ({range_label}): {', '.join(failed)}")
+    else:
+        logger.info(f"✅ Incremental summaries updated for {brand_name} ({range_label})")
+
+    # Now that overall_summary is updated, publish events via QStash
+    if "overall_summary" not in failed:
         try:
             push_overall_summary_events_to_qstash(
                 brand_index, brand_name, brand_key
@@ -1847,9 +1852,7 @@ def execute_summary_queries_incremental(
                 f"❌ Error while publishing overall_summary events to QStash for {brand_name}: {e}"
             )
 
-    except Exception as e:
-        logger.error(f"❌ Error executing incremental summaries for {brand_name}: {e}")
-        traceback.print_exc()
+    return SummaryRunResult(failed)
 
 
 def execute_discount_dashboard_backfill_only(brand_index: int, brand_name: str):

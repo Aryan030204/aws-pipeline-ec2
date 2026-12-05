@@ -11,7 +11,8 @@ import os
 import time
 import traceback
 import uuid
-from concurrent.futures import ThreadPoolExecutor, as_completed
+import queue
+import threading
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
@@ -33,7 +34,9 @@ from pipeline.state import (
     _last_logs_handler,
 )
 from pipeline.db import (
+    brand_run_connection,
     get_db_cursor,
+    revive_connection,
     timed,
     log_db_connection_metrics,
     update_last_fetch_timestamp,
@@ -44,7 +47,14 @@ from pipeline.notifications import (
     trigger_cache_pipeline,
     trigger_utm_pipeline,
 )
-from pipeline import app_channels, mem_probe
+from pipeline import app_channels, mem_probe, pending_summaries
+from pipeline.run_deadline import (
+    BrandRunControl,
+    BrandRunTimeout,
+    brand_run_scope,
+    brand_run_timeout_s,
+    check_deadline,
+)
 from pipeline.app_channels import lookup_app_names, parse_app_id_mapping, unknown_app_ids
 from pipeline.metrics_logging import log_pipeline_run_metrics_async
 from pipeline.shopify_orders import (
@@ -183,6 +193,7 @@ def update_sessions_summary(
     """
     sessions_synced = 0
     atc_sessions_synced = 0
+    problems: List[str] = []  # reported in the brand's run errors (e.g. an incomplete city sessions fetch)
     try:
         with get_db_cursor(brand_index) as (cursor, connection):
             with timed("Ensure session tables"):
@@ -240,6 +251,7 @@ def update_sessions_summary(
                     tz=tz,
                     cursor=cursor,
                     connection=connection,
+                    problems=problems,
                 )
 
                 city_hourly_dates = update_hourly_city_sessions_summary_from_shopifyql(
@@ -251,6 +263,7 @@ def update_sessions_summary(
                     tz=tz,
                     cursor=cursor,
                     connection=connection,
+                    problems=problems,
                 )
 
             # Checkout-initiated/buy-now event sync (ci_events, buy_now_events,
@@ -294,6 +307,7 @@ def update_sessions_summary(
                     f"❌ Error while publishing web vitals QStash event for {brand_name}: {e}"
                 )
 
+            revive_connection(connection)  # after the ShopifyQL / Mongo / QStash calls above
             update_last_fetch_timestamp(cursor, connection, datetime.now(tz))
             logger.info(f"✅ Sessions updated via ShopifyQL for {brand_name}")
 
@@ -315,9 +329,9 @@ def update_sessions_summary(
     except Exception as e:
         logger.error(f"❌ Error updating sessions for {brand_name}: {e}")
         traceback.print_exc()
-        return {"sessions_synced": 0, "atc_sessions_synced": 0}
+        return {"sessions_synced": 0, "atc_sessions_synced": 0, "errors": problems}
 
-    return {"sessions_synced": sessions_synced, "atc_sessions_synced": atc_sessions_synced}
+    return {"sessions_synced": sessions_synced, "atc_sessions_synced": atc_sessions_synced, "errors": problems}
 
 
 # ---------------------------
@@ -472,6 +486,10 @@ def _fetch_and_load_window(
     df = transform_orders_to_df_optimized(filtered, app_id_mapping, tz)
     rows_in_window = len(df)
 
+    # The fetch above can take minutes while this window's DB connection sits idle (the NLB drops idle flows):
+    # reconnect it if it was dropped, before the writes below.
+    revive_connection(connection)
+
     # Load immediately for this window
     batch_size = int(os.environ.get("BATCH_SIZE", 1000))
     loaded = load_data_to_sql_optimized(
@@ -605,6 +623,7 @@ def _process_order_stream(
     product_units = None
 
     for number, window in enumerate(tiles, start=1):
+        check_deadline(f"{process['type']} orders window {number}/{total_windows}")
         replace_window = (
             order_window_replace(window, process["table"], window_end, is_last=(number == total_windows))
             if backfill
@@ -638,6 +657,16 @@ def _process_order_stream(
         total_orders += result.orders
         affected_dates.update(result.affected_dates)
         rto_affected_dates.update(result.rto_affected_dates)
+        if result.loaded and connection is not None and (result.affected_dates or result.rto_affected_dates):
+            # Recorded right away: if this brand run is cut off or fails before the summary step, the next run still
+            # rebuilds these dates (the watermark has already moved past their orders).
+            try:
+                revive_connection(connection)
+                pending_summaries.add_pending(cursor, connection, brand_index, result.affected_dates, "standard")
+                pending_summaries.add_pending(cursor, connection, brand_index, result.rto_affected_dates, "rto")
+            except Exception as e:
+                logger.error(f"[{brand_name}] could not record pending summary dates: {e}")
+                errors.append(f"pending summary dates: {e}")
         if result.product_units is not None:
             if product_units is None:
                 product_units = ({}, {})
@@ -666,6 +695,13 @@ def _process_order_stream(
 
 
 def process_single_brand(brand_index: int, job_id: Optional[str] = None) -> Dict[str, Any]:
+    """One brand's run, on ONE database connection: opened when the brand's turn comes, shared by every step, and
+    dropped when the run ends (see pipeline/db.py brand_run_connection)."""
+    with brand_run_connection(brand_index):
+        return _process_single_brand_body(brand_index, job_id)
+
+
+def _process_single_brand_body(brand_index: int, job_id: Optional[str] = None) -> Dict[str, Any]:
     brand_started_at = time.monotonic()
     if brand_index not in brand_db_configs:
         logger.error(f"❌ Skipping brand {brand_index}: no database config")
@@ -729,6 +765,7 @@ def process_single_brand(brand_index: int, job_id: Optional[str] = None) -> Dict
     logger.info(f"APP_ID_MAPPING_{brand_index} length={len(app_id_mapping_str)}")
 
     # Sessions
+    check_deadline("sessions")
     session_metrics = update_sessions_summary(
         brand_index,
         brand_name,
@@ -742,6 +779,7 @@ def process_single_brand(brand_index: int, job_id: Optional[str] = None) -> Dict
     ) or {}
     sessions_synced = session_metrics.get("sessions_synced", 0)
     atc_sessions_synced = session_metrics.get("atc_sessions_synced", 0)
+    errors.extend(session_metrics.get("errors") or [])
 
     # Track affected dates across all order processing (sparse set, not a range)
     affected_dates: Set[str] = set()
@@ -763,6 +801,7 @@ def process_single_brand(brand_index: int, job_id: Optional[str] = None) -> Dict
         ensure_summary_tables(cursor, connection, brand_index=brand_index)
 
         for process in process_types:
+            check_deadline(f"{process['type']} orders")
             logger.info(
                 f"\n--- Processing {process['type']} orders for {brand_name} ---"
             )
@@ -793,15 +832,8 @@ def process_single_brand(brand_index: int, job_id: Optional[str] = None) -> Dict
             saved = app_channels.save_app_id_mapping(brand_index, learned_channels, brand_name=brand_name)
             if not saved and app_channels.mongo_configured():
                 errors.append("app_id_mapping: new sales channels were not saved (see log)")
-        if learned_channels:
-            try:
-                renamed_dates = app_channels.rename_rows_with_bare_ids(
-                    cursor, connection, learned_channels, brand_name=brand_name
-                )
-                affected_dates.update(renamed_dates)
-            except Exception as e:
-                logger.error(f"[{brand_name}] renaming rows with bare app IDs failed: {e}")
-                errors.append(f"sales channel rename: {e}")
+        # Orders already stored with the bare app ID are deliberately left as they are: only orders loaded from now
+        # on get the learned name (it is in the mapping in memory for the rest of this run, and saved for later runs).
 
         if aws_background.DISCOUNT_DASHBOARD_BACKFILL:
             logger.info(f"🔁 Starting discount dashboard backfill for {brand_name}")
@@ -818,7 +850,70 @@ def process_single_brand(brand_index: int, job_id: Optional[str] = None) -> Dict
                     f"({min(discount_backfill_dates)}..{max(discount_backfill_dates)})"
                 )
 
-    # Record completion
+    # Summaries (INCREMENTAL - only affected dates, sparse), plus any dates an earlier run left pending (a failed
+    # summary, or a run cut off / crashed after loading orders) - see pipeline/pending_summaries.py.
+    check_deadline("summaries")
+    pending_std: List[str] = []
+    pending_rto: List[str] = []
+    try:
+        with get_db_cursor(brand_index) as (cursor, connection):
+            pending_std = pending_summaries.take_pending(cursor, connection, brand_index, "standard")
+            pending_rto = pending_summaries.take_pending(cursor, connection, brand_index, "rto")
+    except BrandRunTimeout:
+        raise
+    except Exception as e:
+        logger.error(f"[{brand_name}] could not read pending summary dates: {e}")
+        errors.append(f"pending summary dates: {e}")
+    retried_std = set(pending_std) - affected_dates
+    retried_rto = set(pending_rto) - rto_affected_dates
+    if retried_std or retried_rto:
+        logger.info(
+            f"🔁 [{brand_name}] also rebuilding {len(retried_std)} standard / {len(retried_rto)} rto date(s) left "
+            "pending by an earlier run"
+        )
+    summary_dates = affected_dates | set(pending_std)
+    summary_rto_dates = rto_affected_dates | set(pending_rto)
+
+    if summary_dates or summary_rto_dates:
+        ordered = sorted(summary_dates)
+        rto_ordered = sorted(summary_rto_dates)
+        logger.info(
+            f"\n--- Updating summaries for {brand_name} "
+            f"(INCREMENTAL: "
+            f"{len(ordered)} standard date(s)"
+            f"{f', {ordered[0]}..{ordered[-1]}' if ordered else ''}; "
+            f"{len(rto_ordered)} rto date(s)"
+            f"{f', {rto_ordered[0]}..{rto_ordered[-1]}' if rto_ordered else ''}) ---"
+        )
+        summary_result = execute_summary_queries_incremental(
+            brand_index,
+            brand_name,
+            brand_key,
+            summary_dates,
+            rto_target_dates=summary_rto_dates,
+        )
+        failed_summaries = list(getattr(summary_result, "failed", []) or [])
+        if failed_summaries:
+            errors.append(f"summaries failed: {', '.join(failed_summaries)} (dates kept for retry next run)")
+        try:
+            with get_db_cursor(brand_index) as (cursor, connection):
+                pending_summaries.settle(
+                    cursor, connection, brand_index, summary_dates, "standard",
+                    succeeded=not getattr(summary_result, "standard_failed", False), brand_name=brand_name,
+                )
+                pending_summaries.settle(
+                    cursor, connection, brand_index, summary_rto_dates, "rto",
+                    succeeded=not getattr(summary_result, "rto_failed", False), brand_name=brand_name,
+                )
+        except Exception as e:
+            logger.error(f"[{brand_name}] could not update pending summary dates: {e}")
+            errors.append(f"pending summary dates: {e}")
+    else:
+        logger.info(
+            f"✔️ No order-based summary updates needed for {brand_name} (no affected dates)"
+        )
+
+    # Record completion (after the summaries, so the timestamp means the dashboard data was rebuilt)
     with timed("Record pipeline completion timestamp"):
         with get_db_cursor(brand_index) as (cursor, connection):
             cursor.execute(
@@ -832,30 +927,7 @@ def process_single_brand(brand_index: int, job_id: Optional[str] = None) -> Dict
             connection.commit()
             logger.info(f"✅ Recorded pipeline completion for {brand_name}")
 
-    # Summaries (INCREMENTAL - only affected dates, sparse)
-    if affected_dates or rto_affected_dates:
-        ordered = sorted(affected_dates)
-        rto_ordered = sorted(rto_affected_dates)
-        logger.info(
-            f"\n--- Updating summaries for {brand_name} "
-            f"(INCREMENTAL: "
-            f"{len(ordered)} standard date(s)"
-            f"{f', {ordered[0]}..{ordered[-1]}' if ordered else ''}; "
-            f"{len(rto_ordered)} rto date(s)"
-            f"{f', {rto_ordered[0]}..{rto_ordered[-1]}' if rto_ordered else ''}) ---"
-        )
-        execute_summary_queries_incremental(
-            brand_index,
-            brand_name,
-            brand_key,
-            affected_dates,
-            rto_target_dates=rto_affected_dates,
-        )
-    else:
-        logger.info(
-            f"✔️ No order-based summary updates needed for {brand_name} (no affected dates)"
-        )
-
+    check_deadline("bundle rollups")
     if is_bundle_rollup_brand(brand_name, brand_key, shop_name):
         try:
             with get_db_cursor(brand_index) as (cursor, connection):
@@ -874,6 +946,7 @@ def process_single_brand(brand_index: int, job_id: Optional[str] = None) -> Dict
             errors.append(f"bundle rollups: {e}")
 
     # --- ShopifyQL Summaries (Always updated for 'today' or affected range) ---
+    check_deadline("UTM / traffic / referrer summaries")
     try:
         today_iso = aws_background.now_ist().date().isoformat()
         u_min = min(affected_dates) if affected_dates else today_iso
@@ -1015,9 +1088,109 @@ def resolve_brand_concurrency(n_brands: int, backfill_active: bool, env=None) ->
     return max(1, min(n_brands, wanted)), name
 
 
+# Brands whose worker thread is alive right now, across every run (scheduled groups and manual triggers). A brand
+# that was cut off keeps its entry until its thread really exits, so the next run skips it instead of starting a
+# second copy next to it.
+_running_brands: Set[int] = set()
+_running_brands_lock = threading.Lock()
+_BRAND_POLL_S = 1.0
+
+
+def _claim_brand(brand_index: int) -> bool:
+    with _running_brands_lock:
+        if brand_index in _running_brands:
+            return False
+        _running_brands.add(brand_index)
+        return True
+
+
+def _release_brand(brand_index: int) -> None:
+    with _running_brands_lock:
+        _running_brands.discard(brand_index)
+
+
+def _brand_thread(brand_index: int, job_id: str, control: BrandRunControl, done: "queue.Queue") -> None:
+    outcome: Dict[str, Any] = {}
+    try:
+        with brand_run_scope(control):
+            outcome["result"] = process_single_brand(brand_index, job_id)
+    except BaseException as e:  # reported by the orchestrator, never lost in the thread
+        outcome["error"] = e
+        outcome["traceback"] = traceback.format_exc()
+    finally:
+        _release_brand(brand_index)
+        done.put((brand_index, outcome))
+
+
+def _run_brands(
+    target_indices: List[int], job_id: str, max_workers: int, timeout_s: Optional[float]
+) -> List[Dict[str, Any]]:
+    """Runs the brands, at most `max_workers` at a time, and returns their metrics.
+
+    With a timeout (regular runs), a brand still running `timeout_s` after it STARTED is cut off: logged as
+    BRAND_TIMEOUT, reported as failed, and its cancel flag is set so the thread stops at its next step. The run does
+    not wait for it, and a cut-off thread no longer counts toward `max_workers`, so one stuck brand can neither hold
+    up the brands queued behind it nor the group's next tick. Plain daemon threads, not a ThreadPoolExecutor: a
+    pool's worker slot (and its shutdown) would stay blocked by a thread that never returns."""
+    metrics: List[Dict[str, Any]] = []
+    done: "queue.Queue" = queue.Queue()
+    waiting = list(target_indices)
+    active: Dict[int, BrandRunControl] = {}
+
+    def name_of(idx: int) -> str:
+        return os.environ.get(f"BRAND_NAME_{idx}", f"Brand_{idx}")
+
+    logger.info(f"🚀 Starting {len(target_indices)} brand worker threads...")
+    while waiting or active:
+        while waiting and len(active) < max_workers:
+            idx = waiting.pop(0)
+            if not _claim_brand(idx):
+                message = "skipped: this brand's previous run is still running (it was cut off and has not exited yet)"
+                logger.warning(f"⏭️ BRAND_SKIPPED brand={name_of(idx)}: {message}")
+                metrics.append(_empty_brand_metrics(idx, name_of(idx), success=False, error_message=message))
+                continue
+            control = BrandRunControl(timeout_s)
+            active[idx] = control
+            threading.Thread(
+                target=_brand_thread,
+                args=(idx, job_id, control, done),
+                name=f"brand-{idx}",
+                daemon=True,
+            ).start()
+
+        try:
+            idx, outcome = done.get(timeout=_BRAND_POLL_S)
+        except queue.Empty:
+            idx = None
+        if idx is not None and idx in active:
+            del active[idx]
+            name = name_of(idx)
+            if "error" in outcome:
+                e = outcome["error"]
+                logger.error(f"❌ Failed processing brand {name}: {e}\n{outcome.get('traceback', '')}")
+                metrics.append(_empty_brand_metrics(idx, name, success=False, error_message=str(e)))
+            else:
+                if isinstance(outcome.get("result"), dict):
+                    metrics.append(outcome["result"])
+                logger.info(f"✅ Successfully completed brand: {name}")
+            log_db_connection_metrics(f"DB_CONNECTION_METRICS_BRAND_FUTURE_DONE brand={name}")
+
+        for idx, control in list(active.items()):
+            if control.timeout_s is not None and control.elapsed() > control.timeout_s:
+                control.cancelled.set()
+                del active[idx]
+                name = name_of(idx)
+                message = f"timed out: still running after {control.timeout_s:g}s; cut off, the run moved on"
+                logger.error(f"⏱️ BRAND_TIMEOUT brand={name} brand_index={idx}: {message}")
+                cut = _empty_brand_metrics(idx, name, success=False, error_message=message)
+                cut["duration_seconds"] = round(control.elapsed(), 2)
+                metrics.append(cut)
+    return metrics
+
+
 def _execute_pipeline_run(target_indices: List[int], run_id: Optional[str] = None) -> None:
     """
-    The actual ETL run: preflight migrations, per-brand ThreadPoolExecutor,
+    The actual ETL run: preflight migrations, per-brand worker threads (_run_brands),
     cache/UTM triggers, and (when run_id is given - only manual/dashboard
     triggers pass one) the STARTED/COMPLETED/FAILED webhook calls. Shared by
     every caller - each per-cron-group job (_run_brand_group), the backfill
@@ -1097,32 +1270,11 @@ def _execute_pipeline_run(target_indices: List[int], run_id: Optional[str] = Non
             f"{', backfill mode' if backfill_run else ''})"
         )
 
-        brand_run_metrics: List[Dict[str, Any]] = []
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            logger.info(f"🚀 Starting {len(target_indices)} brand worker threads...")
-            futures = {
-                executor.submit(process_single_brand, i, job_id): i for i in target_indices
-            }
-            for fut in as_completed(futures):
-                idx = futures[fut]
-                name = os.environ.get(f"BRAND_NAME_{idx}", f"Brand_{idx}")
-                try:
-                    result = fut.result()
-                    if isinstance(result, dict):
-                        brand_run_metrics.append(result)
-                    logger.info(f"✅ Successfully completed brand: {name}")
-                except Exception as e:
-                    logger.error(f"❌ Failed processing brand {name}: {e}")
-                    traceback.print_exc()
-                    brand_run_metrics.append(
-                        _empty_brand_metrics(idx, name, success=False, error_message=str(e))
-                    )
-                finally:
-                    log_db_connection_metrics(
-                        f"DB_CONNECTION_METRICS_BRAND_FUTURE_DONE brand={name}"
-                    )
+        # Regular runs cap each brand (BRAND_RUN_TIMEOUT_S, default 6 min); a backfill run has no cap.
+        timeout_s = None if backfill_run else brand_run_timeout_s()
+        brand_run_metrics = _run_brands(target_indices, job_id, max_workers, timeout_s)
 
-        logger.info("🏁 All brand worker threads have returned.")
+        logger.info("🏁 All brand worker threads have returned (or were cut off).")
 
         end = aws_background.now_ist()
         dur = (end - job_start_time).total_seconds()
