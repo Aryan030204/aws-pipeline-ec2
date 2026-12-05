@@ -20,6 +20,7 @@ from urllib3.util.retry import Retry
 from pipeline.state import IST, logger
 from pipeline.db import get_db_cursor, revive_connection, timed
 from pipeline.region import normalize_state_name
+from pipeline.run_deadline import check_deadline
 from pipeline.schema_migrations import city_tables_have_state
 
 # aws_background still owns is_backfill_active_for/get_backfill_window_for_brand
@@ -539,6 +540,28 @@ def _regions_query(day: Optional[str]) -> str:
     """
 
 
+SHOPIFYQL_THROTTLE_RETRIES = 3
+SHOPIFYQL_THROTTLE_MAX_WAIT_S = 65.0
+
+
+def _throttle_wait_seconds(errors, now: Optional[datetime] = None) -> Optional[float]:
+    """Seconds to wait when Shopify answered THROTTLED (None otherwise): until the cost window's `windowResetAt` plus
+    one second, kept between 1 and SHOPIFYQL_THROTTLE_MAX_WAIT_S; 10 s when Shopify gives no reset time."""
+    for err in errors or []:
+        ext = (err or {}).get("extensions") or {}
+        if ext.get("code") != "THROTTLED":
+            continue
+        reset_at = (ext.get("cost") or {}).get("windowResetAt")
+        try:
+            reset = datetime.fromisoformat(str(reset_at).replace("Z", "+00:00"))
+            current = now or datetime.now(reset.tzinfo)
+            wait = (reset - current).total_seconds() + 1
+        except (TypeError, ValueError):
+            wait = 10.0
+        return min(SHOPIFYQL_THROTTLE_MAX_WAIT_S, max(1.0, wait))
+    return None
+
+
 class _CityQueryClient:
     """One HTTP session for all of a fetch's ShopifyQL requests (recreated after a connection error)."""
 
@@ -573,25 +596,41 @@ class _CityQueryClient:
     }}
     '''
         payload = {"query": graphql_query}
-        resp = None
-        for attempt in range(1, 4):
-            try:
-                with timed(f"ShopifyQL {self.label} fetch ({what}) [attempt {attempt}/3]"):
-                    resp = self.session.post(self.url, headers=self.headers, data=json.dumps(payload), timeout=60)
-                break
-            except Exception as e:
-                logger.warning(f"⚠️ Attempt {attempt}/3 failed: {e}")
-                self.close()
-                self.session = _make_shopifyql_session()
-                time.sleep(2**attempt)
+        throttled = 0
+        while True:
+            resp = None
+            for attempt in range(1, 4):
+                try:
+                    with timed(f"ShopifyQL {self.label} fetch ({what}) [attempt {attempt}/3]"):
+                        resp = self.session.post(self.url, headers=self.headers, data=json.dumps(payload), timeout=60)
+                    break
+                except Exception as e:
+                    logger.warning(f"⚠️ Attempt {attempt}/3 failed: {e}")
+                    self.close()
+                    self.session = _make_shopifyql_session()
+                    time.sleep(2**attempt)
 
-        if not resp or resp.status_code != 200:
-            logger.error(f"❌ ShopifyQL {self.label} failed ({what}): {resp.status_code if resp else 'No response'}")
-            return None
-        body = resp.json()
-        if body.get("errors"):
-            logger.error(f"❌ GraphQL errors ({self.label}, {what}): {json.dumps(body['errors'])}")
-            return None
+            if not resp or resp.status_code != 200:
+                logger.error(f"❌ ShopifyQL {self.label} failed ({what}): {resp.status_code if resp else 'No response'}")
+                return None
+            body = resp.json()
+            errors = body.get("errors")
+            wait_s = _throttle_wait_seconds(errors)
+            if wait_s is not None and throttled < SHOPIFYQL_THROTTLE_RETRIES:
+                # The store's ShopifyQL cost allowance ran out (every city day / region batch costs ~46 points of
+                # 1000 per window): wait for the window to reset and ask again instead of dropping the day.
+                throttled += 1
+                logger.warning(
+                    f"⏳ ShopifyQL {self.label} throttled ({what}); waiting {wait_s:.0f}s for the cost window to reset "
+                    f"(retry {throttled}/{SHOPIFYQL_THROTTLE_RETRIES})"
+                )
+                check_deadline("waiting on a ShopifyQL rate limit")
+                time.sleep(wait_s)
+                continue
+            if errors:
+                logger.error(f"❌ GraphQL errors ({self.label}, {what}): {json.dumps(errors)}")
+                return None
+            break
         ql_result = body.get("data", {}).get("shopifyqlQuery", {})
         if ql_result.get("parseErrors"):
             logger.error(f"❌ Parse errors ({self.label}, {what}): {ql_result['parseErrors']}")

@@ -105,6 +105,53 @@ class CityPagingTests(unittest.TestCase):
         self.assertEqual(len(problems), 1)
 
 
+THROTTLED_ERRORS = [{
+    "message": "Rate limited. Please retry later.",
+    "extensions": {"code": "THROTTLED", "cost": {
+        "requestedQueryCost": 46, "maximumAvailable": 1000, "currentlyAvailable": 28,
+        "windowResetAt": "2026-12-05T07:31:00+00:00",
+    }},
+    "path": ["shopifyqlQuery"],
+}]
+
+
+class ShopifyQLThrottleTests(unittest.TestCase):
+    def test_wait_runs_until_the_cost_window_resets(self):
+        from datetime import datetime, timezone
+
+        now = datetime(2026, 12, 5, 7, 30, 29, tzinfo=timezone.utc)
+        self.assertEqual(ql._throttle_wait_seconds(THROTTLED_ERRORS, now=now), 32.0)  # 31 s to reset + 1
+        self.assertIsNone(ql._throttle_wait_seconds([{"message": "other"}], now=now))
+        self.assertIsNone(ql._throttle_wait_seconds(None, now=now))
+
+    def test_a_throttled_reply_is_waited_out_and_retried_not_dropped(self):
+        throttled = MagicMock(status_code=200)
+        throttled.json.return_value = {"errors": THROTTLED_ERRORS}
+        ok = MagicMock(status_code=200)
+        ok.json.return_value = {"data": {"shopifyqlQuery": {"tableData": {"rows": []}, "parseErrors": []}}}
+        session = MagicMock()
+        session.post.side_effect = [throttled, ok]
+        with mock.patch.object(ql, "_make_shopifyql_session", return_value=session), \
+             mock.patch.object(ql, "_format_shopifyql_table", return_value=[{"day": "2026-12-04"}]), \
+             mock.patch.object(ql, "_throttle_wait_seconds", side_effect=[3.0, None]), \
+             mock.patch.object(ql.time, "sleep") as sleep:
+            rows = ql._CityQueryClient("shop", "tok", "hourly city sessions").rows("FROM sessions", "2026-12-04")
+        self.assertEqual(rows, [{"day": "2026-12-04"}])
+        sleep.assert_called_once_with(3.0)
+        self.assertEqual(session.post.call_count, 2)
+
+    def test_it_gives_up_after_a_few_throttled_replies(self):
+        throttled = MagicMock(status_code=200)
+        throttled.json.return_value = {"errors": THROTTLED_ERRORS}
+        session = MagicMock()
+        session.post.return_value = throttled
+        with mock.patch.object(ql, "_make_shopifyql_session", return_value=session), \
+             mock.patch.object(ql.time, "sleep"):
+            rows = ql._CityQueryClient("shop", "tok", "daily city sessions").rows("FROM sessions", "2026-12-04")
+        self.assertIsNone(rows)
+        self.assertEqual(session.post.call_count, ql.SHOPIFYQL_THROTTLE_RETRIES + 1)
+
+
 # ---------------------------------------------------------------------------
 # C2 - per-brand time limit
 # ---------------------------------------------------------------------------
