@@ -151,6 +151,79 @@ class ShopifyQLThrottleTests(unittest.TestCase):
         self.assertIsNone(rows)
         self.assertEqual(session.post.call_count, ql.SHOPIFYQL_THROTTLE_RETRIES + 1)
 
+    def test_the_plain_sessions_fetch_also_waits_out_a_throttle(self):
+        throttled = MagicMock(status_code=200)
+        throttled.json.return_value = {"errors": THROTTLED_ERRORS}
+        ok = MagicMock(status_code=200)
+        ok.json.return_value = {"data": {"shopifyqlQuery": {"tableData": {"rows": []}, "parseErrors": []}}}
+        session = MagicMock()
+        session.post.side_effect = [throttled, ok]
+        hour_row = {"hour": "5", "day": "2026-12-04", "session_device_type": "mobile", "sessions": 3,
+                    "sessions_with_cart_additions": 1}
+        with mock.patch.object(ql, "_make_shopifyql_session", return_value=session), \
+             mock.patch.object(ql, "_format_shopifyql_table", return_value=[hour_row]), \
+             mock.patch.object(ql, "_throttle_wait_seconds", side_effect=[3.0, None]), \
+             mock.patch.object(ql.time, "sleep"):
+            rows = ql.fetch_shopify_hourly_sessions_via_shopifyql("shop", "v", "tok", start_date="2026-12-04",
+                                                                  end_date="2026-12-04")
+        self.assertEqual(session.post.call_count, 2)
+        self.assertEqual(rows[0]["mobile_sessions"], 3)
+
+
+class ShopifyQLQueryTextTests(unittest.TestCase):
+    def test_the_query_goes_in_a_graphql_variable_so_quotes_cannot_break_the_request(self):
+        import json
+
+        ok = MagicMock(status_code=200)
+        ok.json.return_value = {"data": {"shopifyqlQuery": {"tableData": None, "parseErrors": []}}}
+        session = MagicMock()
+        session.post.return_value = ok
+        ql_text = "FROM sessions WHERE session_region IN ('Hawke\\'s Bay', \"x\")"
+        with mock.patch.object(ql, "_make_shopifyql_session", return_value=session):
+            ql._ShopifyQLClient("shop", "tok", "hourly city sessions").rows(ql_text, "2026-12-04")
+        payload = json.loads(session.post.call_args.kwargs["data"])
+        self.assertEqual(payload["variables"]["q"], ql_text)
+        self.assertNotIn("Hawke", payload["query"])
+        self.assertIn("shopifyqlQuery(query: $q)", payload["query"])
+
+    def test_a_rejected_region_batch_is_split_so_only_the_bad_region_is_lost(self):
+        fake = FakeShopifyQL({"A": 2, "B'x": 2, "C": 1}, limit=3)
+
+        def rows(self, query, what):
+            self.last_failure = None
+            if "B\\'x" in query and "GROUP BY session_region" not in query:
+                self.last_failure = "query"
+                return None
+            return fake.rows(query, what)
+
+        status = {}
+        with mock.patch.object(ql, "CITY_QUERY_ROW_LIMIT", 3), \
+             mock.patch.object(ql, "_make_shopifyql_session"), \
+             mock.patch.object(ql._ShopifyQLClient, "rows", rows):
+            out = ql._fetch_city_rows("shop", "tok", "2026-12-01", "2026-12-01", hourly=False, status=status)
+        self.assertEqual(sorted({r["session_region"] for r in out}), ["A", "C"])
+        self.assertEqual(len(out), 3)
+        self.assertTrue(status["truncated"])
+        self.assertEqual(status["truncated_days"], ["2026-12-01"])
+
+    def test_an_unreachable_shopify_still_gives_up_on_the_day(self):
+        fake = FakeShopifyQL({"A": 2, "B": 2}, limit=3)
+
+        def rows(self, query, what):
+            self.last_failure = None
+            if "session_region IN (" in query:
+                self.last_failure = "transport"
+                return None
+            return fake.rows(query, what)
+
+        status = {}
+        with mock.patch.object(ql, "CITY_QUERY_ROW_LIMIT", 3), \
+             mock.patch.object(ql, "_make_shopifyql_session"), \
+             mock.patch.object(ql._ShopifyQLClient, "rows", rows):
+            out = ql._fetch_city_rows("shop", "tok", "2026-12-01", "2026-12-01", hourly=False, status=status)
+        self.assertEqual(len(out), 3)  # the first (capped) reply is kept
+        self.assertTrue(status["truncated"])
+
 
 # ---------------------------------------------------------------------------
 # C2 - per-brand time limit
@@ -351,6 +424,40 @@ class ReviveConnectionTests(unittest.TestCase):
         db.revive_connection(cnx)
         cnx.cursor.assert_not_called()
         cnx.reconnect.assert_not_called()
+
+
+class CancelAbandonedQueryTests(unittest.TestCase):
+    def _timeout(self, errno=3024):
+        err = Exception("The Read Operation timed out")
+        err.errno = errno
+        return err
+
+    def _cancel(self, err, connection_id=366037):
+        cnx = MagicMock()
+        cnx._pipeline_connection_id = connection_id
+        killer = MagicMock()
+        with mock.patch.dict(db.brand_db_configs, {2: {"host": "h", "read_timeout": 120}}), \
+             mock.patch.object(db.mysql.connector, "connect", return_value=killer) as connect:
+            db._cancel_abandoned_query(cnx, 2, "Brand", err)
+        return connect, killer
+
+    def test_a_read_timeout_kills_the_query_still_running_on_the_server(self):
+        connect, killer = self._cancel(self._timeout())
+        killer.cursor.return_value.execute.assert_called_once_with("KILL QUERY 366037")
+        self.assertEqual(connect.call_args.kwargs["read_timeout"], 15)
+        killer.close.assert_called_once()
+
+    def test_a_lost_connection_mid_query_is_cancelled_too(self):
+        _, killer = self._cancel(self._timeout(errno=2013))
+        killer.cursor.return_value.execute.assert_called_once_with("KILL QUERY 366037")
+
+    def test_other_errors_do_not_kill_anything(self):
+        connect, _ = self._cancel(self._timeout(errno=1062))
+        connect.assert_not_called()
+
+    def test_nothing_is_done_without_a_known_connection_id(self):
+        connect, _ = self._cancel(self._timeout(), connection_id=None)
+        connect.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

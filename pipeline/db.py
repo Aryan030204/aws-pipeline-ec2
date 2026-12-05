@@ -492,6 +492,8 @@ def _open_mysql_connection_once(
             connection_id = row[0] if row else None
         finally:
             cursor.close()
+        # Kept on the (raw) connection so a query this connection gives up on can be cancelled on the server.
+        cnx._pipeline_connection_id = connection_id
     except Exception as e:
         logger.debug(
             "Could not fetch MySQL connection id for brand=%s brand_index=%s: %s",
@@ -603,6 +605,63 @@ def _log_discarded(brand_name: str, brand_index: int, e: BaseException) -> None:
         type(e).__name__,
         e,
     )
+
+
+# Client-side errors after which the statement may still be running on the server: a read timeout (3024) or the
+# connection dropping mid-query (2013). Closing our socket does NOT stop it there.
+_ABANDONED_QUERY_ERRNOS = {2013, 3024}
+
+
+def _cancel_abandoned_query(cnx, brand_index: int, brand_name: str, e: BaseException) -> None:
+    """After a read timeout, MySQL keeps executing the statement we stopped waiting for (e.g. the sales_summary
+    INSERT ... SELECT), holding its locks and CPU. The next summary / run then waits behind it, times out too and
+    leaves another one behind - so a single slow query snowballs into timeouts on every run. KILL QUERY it from a
+    short-lived side connection."""
+    if getattr(e, "errno", None) not in _ABANDONED_QUERY_ERRNOS:
+        return
+    try:
+        connection_id = getattr(cnx, "_pipeline_connection_id", None)
+    except Exception:
+        connection_id = None
+    config = brand_db_configs.get(brand_index)
+    if not connection_id or not config:
+        return
+    killer = None
+    try:
+        side_config = dict(config)
+        side_config.update(connection_timeout=10, read_timeout=15, write_timeout=15)
+        side_config.pop("pool_name", None)
+        side_config.pop("pool_size", None)
+        killer = mysql.connector.connect(**side_config)
+        cur = killer.cursor()
+        try:
+            cur.execute(f"KILL QUERY {int(connection_id)}")
+        finally:
+            cur.close()
+        logger.warning(
+            "DB_QUERY_CANCELLED brand=%s brand_index=%s connection_id=%s: stopped the statement still running on the "
+            "server after the client gave up on it (%s)",
+            brand_name,
+            brand_index,
+            connection_id,
+            type(e).__name__,
+        )
+    except Exception as kill_err:
+        # 1094 Unknown thread id = it already finished or the server dropped it: nothing to cancel.
+        if getattr(kill_err, "errno", None) != 1094:
+            logger.warning(
+                "DB_QUERY_CANCEL_FAILED brand=%s brand_index=%s connection_id=%s error=%s",
+                brand_name,
+                brand_index,
+                connection_id,
+                kill_err,
+            )
+    finally:
+        if killer is not None:
+            try:
+                killer.close()
+            except Exception:
+                pass
 
 
 def _close_for_good(cnx, brand_name: str, brand_index: int, failed: bool, keep_in_pool: bool) -> None:
@@ -737,6 +796,7 @@ def get_db_connection(
             yield cnx
         except Exception as e:
             _log_discarded(brand_name, brand_index, e)
+            _cancel_abandoned_query(cnx, brand_index, brand_name, e)
             run.drop(failed=True)
             raise
         else:
@@ -755,6 +815,7 @@ def get_db_connection(
     except Exception as e:
         failed = True
         _log_discarded(brand_name, brand_index, e)
+        _cancel_abandoned_query(cnx, brand_index, brand_name, e)
         try:
             if cnx.in_transaction:
                 cnx.rollback()

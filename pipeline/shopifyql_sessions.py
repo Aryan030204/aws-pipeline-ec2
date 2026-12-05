@@ -20,7 +20,7 @@ from urllib3.util.retry import Retry
 from pipeline.state import IST, logger
 from pipeline.db import get_db_cursor, revive_connection, timed
 from pipeline.region import normalize_state_name
-from pipeline.run_deadline import check_deadline
+from pipeline.run_deadline import BrandRunTimeout, check_deadline
 from pipeline.schema_migrations import city_tables_have_state
 
 # aws_background still owns is_backfill_active_for/get_backfill_window_for_brand
@@ -165,95 +165,10 @@ def fetch_shopify_sessions_via_shopifyql(
     VISUALIZE sessions, sessions_with_cart_additions TYPE list_with_dimension_values
     """
 
-    # Flatten & escape for GraphQL
-    ql_flat = shopify_ql.replace("\n", " ").strip()
-    ql_flat = ql_flat.replace('"', '\\"')
-
-    graphql_query = f'''
-    query {{
-      shopifyqlQuery(query: "{ql_flat}") {{
-        tableData {{
-          rows
-          columns {{
-            name
-            dataType
-            displayName
-          }}
-        }}
-        parseErrors
-      }}
-    }}
-    '''
-
-    payload = {"query": graphql_query}
-    # Force the ShopifyQL-compatible version explicitly
-    shopifyql_api_version = "2025-10"
-    url = f"https://{shop_name}.myshopify.com/admin/api/{shopifyql_api_version}/graphql.json"
-    headers = {
-        "Content-Type": "application/json",
-        "X-Shopify-Access-Token": access_token,
-    }
-
-    # --- NEW: short-lived session + manual retry on connection errors ---
-    session = _make_shopifyql_session()
+    # Shared client: retries connection errors and waits out THROTTLED replies.
+    client = _ShopifyQLClient(shop_name, access_token, "sessions")
     try:
-        resp = None
-        last_exc: Optional[Exception] = None
-
-        for attempt in range(1, 4):  # up to 3 tries
-            try:
-                with timed(
-                    f"ShopifyQL fetch (sessions DURING today) [attempt {attempt}/3]"
-                ):
-                    resp = session.post(
-                        url, headers=headers, data=json.dumps(payload), timeout=60
-                    )
-                last_exc = None
-                break  # success
-            except Exception as e:
-                last_exc = e
-                logger.warning(
-                    f"⚠️ ShopifyQL sessions call failed on attempt {attempt}/3: {e}"
-                )
-                # recreate the session in case the connection pool is in a bad state
-                try:
-                    session.close()
-                except Exception:
-                    pass
-                session = _make_shopifyql_session()
-                time.sleep(2**attempt)  # simple backoff: 2s, 4s, 8s
-
-        if last_exc is not None:
-            logger.error(f"❌ ShopifyQL sessions failed after 3 attempts: {last_exc}")
-            return []
-
-        if resp.status_code != 200:
-            logger.error(
-                f"❌ ShopifyQL sessions API error: HTTP {resp.status_code} - {resp.text[:500]}"
-            )
-            return []
-
-        body = resp.json()
-
-        # Top-level GraphQL errors
-        if body.get("errors"):
-            logger.error(f"❌ ShopifyQL GraphQL errors: {json.dumps(body['errors'])}")
-            return []
-
-        ql_result = (body.get("data") or {}).get("shopifyqlQuery") or {}
-
-        # Parse errors
-        parse_errors = ql_result.get("parseErrors") or []
-        if parse_errors:
-            logger.error(f"❌ ShopifyQL parse errors: {parse_errors}")
-            return []
-
-        table_data = ql_result.get("tableData")
-        if not table_data:
-            logger.warning("ShopifyQL sessions: no tableData in response")
-            return []
-
-        rows = _format_shopifyql_table(table_data)
+        rows = client.rows(shopify_ql, date_clause)
         if not rows:
             logger.info("ShopifyQL sessions: 0 rows returned for today")
             return []
@@ -280,15 +195,14 @@ def fetch_shopify_sessions_via_shopifyql(
         logger.info(f"✅ ShopifyQL sessions received {len(results)} daily rows")
         return results
 
+    except BrandRunTimeout:
+        raise
     except Exception as e:
         logger.error(f"❌ Exception while calling ShopifyQL sessions: {e}")
         traceback.print_exc()
         return []
     finally:
-        try:
-            session.close()
-        except Exception:
-            pass
+        client.close()
 
 
 def fetch_shopify_hourly_sessions_via_shopifyql(
@@ -328,74 +242,10 @@ def fetch_shopify_hourly_sessions_via_shopifyql(
     VISUALIZE sessions, sessions_with_cart_additions TYPE list_with_dimension_values
     """
 
-    ql_flat = shopify_ql.replace("\n", " ").strip().replace('"', '\\"')
-
-    graphql_query = f'''
-    query {{
-      shopifyqlQuery(query: "{ql_flat}") {{
-        tableData {{
-          rows
-          columns {{
-            name
-            dataType
-            displayName
-          }}
-        }}
-        parseErrors
-      }}
-    }}
-    '''
-
-    payload = {"query": graphql_query}
-    shopifyql_api_version = "2025-10"
-    url = f"https://{shop_name}.myshopify.com/admin/api/{shopifyql_api_version}/graphql.json"
-    headers = {
-        "Content-Type": "application/json",
-        "X-Shopify-Access-Token": access_token,
-    }
-
-    session = _make_shopifyql_session()
+    # Shared client: retries connection errors and waits out THROTTLED replies.
+    client = _ShopifyQLClient(shop_name, access_token, "hourly sessions")
     try:
-        resp = None
-        for attempt in range(1, 4):
-            try:
-                with timed(
-                    f"ShopifyQL hourly fetch ({date_clause}) [attempt {attempt}/3]"
-                ):
-                    resp = session.post(
-                        url, headers=headers, data=json.dumps(payload), timeout=60
-                    )
-                break
-            except Exception as e:
-                logger.warning(f"⚠️ Attempt {attempt}/3 failed: {e}")
-                try:
-                    session.close()
-                except:
-                    pass
-                session = _make_shopifyql_session()
-                time.sleep(2**attempt)
-
-        if not resp or resp.status_code != 200:
-            logger.error(
-                f"❌ ShopifyQL hourly failed: {resp.status_code if resp else 'No response'}"
-            )
-            return []
-
-        body = resp.json()
-        if body.get("errors"):
-            logger.error(f"❌ GraphQL errors: {json.dumps(body['errors'])}")
-            return []
-
-        ql_result = body.get("data", {}).get("shopifyqlQuery", {})
-        if ql_result.get("parseErrors"):
-            logger.error(f"❌ Parse errors: {ql_result['parseErrors']}")
-            return []
-
-        table_data = ql_result.get("tableData")
-        if not table_data:
-            return []
-
-        rows = _format_shopifyql_table(table_data)
+        rows = client.rows(shopify_ql, date_clause)
         if not rows:
             return []
 
@@ -460,14 +310,13 @@ def fetch_shopify_hourly_sessions_via_shopifyql(
             f"✅ ShopifyQL hourly received {len(rows)} raw rows, aggregated into {len(results)} hourly records"
         )
         return results
+    except BrandRunTimeout:
+        raise
     except Exception as e:
         logger.error(f"❌ ShopifyQL hourly exception: {e}")
         return []
     finally:
-        try:
-            session.close()
-        except Exception:
-            pass
+        client.close()
 
 
 CITY_QUERY_ROW_LIMIT = 10000  # Shopify returns at most this many rows per city query
@@ -562,13 +411,32 @@ def _throttle_wait_seconds(errors, now: Optional[datetime] = None) -> Optional[f
     return None
 
 
-class _CityQueryClient:
-    """One HTTP session for all of a fetch's ShopifyQL requests (recreated after a connection error)."""
+_SHOPIFYQL_GRAPHQL = """
+query ShopifyQL($q: String!) {
+  shopifyqlQuery(query: $q) {
+    tableData {
+      rows
+      columns {
+        name
+        dataType
+        displayName
+      }
+    }
+    parseErrors
+  }
+}
+"""
+
+
+class _ShopifyQLClient:
+    """One HTTP session for all of a fetch's ShopifyQL requests (recreated after a connection error); waits out
+    THROTTLED replies instead of dropping the data."""
 
     def __init__(self, shop_name: str, access_token: str, label: str):
         self.url = f"https://{shop_name}.myshopify.com/admin/api/2025-10/graphql.json"
         self.headers = {"Content-Type": "application/json", "X-Shopify-Access-Token": access_token}
         self.label = label
+        self.last_failure: Optional[str] = None
         self.session = _make_shopifyql_session()
 
     def close(self) -> None:
@@ -578,24 +446,13 @@ class _CityQueryClient:
             pass
 
     def rows(self, shopify_ql: str, what: str) -> Optional[List[Dict[str, Any]]]:
-        """The query's rows, or None when it failed (logged)."""
-        ql_flat = shopify_ql.replace("\n", " ").strip().replace('"', '\\"')
-        graphql_query = f'''
-    query {{
-      shopifyqlQuery(query: "{ql_flat}") {{
-        tableData {{
-          rows
-          columns {{
-            name
-            dataType
-            displayName
-          }}
-        }}
-        parseErrors
-      }}
-    }}
-    '''
-        payload = {"query": graphql_query}
+        """The query's rows, or None when it failed (logged). After a failure, `last_failure` says why: "query" when
+        Shopify rejected the query itself (GraphQL / ShopifyQL errors), "transport" for HTTP / connection failures."""
+        self.last_failure = None
+        # The ShopifyQL text goes in a GraphQL *variable*, not pasted into the GraphQL document: pasted, a value such
+        # as a region name with an apostrophe produced an invalid GraphQL string ("Expected string or block string,
+        # but it was malformed") and the whole request was rejected.
+        payload = {"query": _SHOPIFYQL_GRAPHQL, "variables": {"q": shopify_ql.replace("\n", " ").strip()}}
         throttled = 0
         while True:
             resp = None
@@ -612,6 +469,7 @@ class _CityQueryClient:
 
             if not resp or resp.status_code != 200:
                 logger.error(f"❌ ShopifyQL {self.label} failed ({what}): {resp.status_code if resp else 'No response'}")
+                self.last_failure = "transport"
                 return None
             body = resp.json()
             errors = body.get("errors")
@@ -629,16 +487,21 @@ class _CityQueryClient:
                 continue
             if errors:
                 logger.error(f"❌ GraphQL errors ({self.label}, {what}): {json.dumps(errors)}")
+                self.last_failure = "transport" if wait_s is not None else "query"
                 return None
             break
-        ql_result = body.get("data", {}).get("shopifyqlQuery", {})
+        ql_result = (body.get("data") or {}).get("shopifyqlQuery") or {}
         if ql_result.get("parseErrors"):
             logger.error(f"❌ Parse errors ({self.label}, {what}): {ql_result['parseErrors']}")
+            self.last_failure = "query"
             return None
         table_data = ql_result.get("tableData")
         if not table_data:
             return []
         return _format_shopifyql_table(table_data)
+
+
+_CityQueryClient = _ShopifyQLClient  # older name
 
 
 def _days_between(start_date: Optional[str], end_date: Optional[str]) -> List[Optional[str]]:
@@ -663,7 +526,7 @@ def _fetch_city_rows(
 ) -> List[Dict[str, Any]]:
     """Every raw city row for the range: one request per day, split by region when a day reaches the limit."""
     label = "hourly city sessions" if hourly else "daily city sessions"
-    client = _CityQueryClient(shop_name, access_token, label)
+    client = _ShopifyQLClient(shop_name, access_token, label)
     all_rows: List[Dict[str, Any]] = []
     truncated_days: List[str] = []
     truncated = False  # any day of the range may be missing rows
@@ -685,7 +548,18 @@ def _fetch_city_rows(
         nonlocal day_truncated
         rows = client.rows(_city_query(day, hourly, _region_filter_clause(regions)), f"{day or 'today'}, {len(regions)} region(s)")
         if rows is None:
-            return None
+            if client.last_failure != "query":
+                return None  # Shopify unreachable / rate limited too long: give up on the day
+            # Shopify rejected this batch's query (e.g. an odd character in one region name): split it so only the
+            # offending region is lost, not the whole day.
+            if len(regions) == 1:
+                day_truncated = True
+                logger.error(
+                    f"❌ ShopifyQL {label}: region {regions[0]!r} could not be queried on {day or 'today'}; "
+                    "its rows are missing"
+                )
+                return []
+            return split_regions(day, regions)
         if len(rows) < CITY_QUERY_ROW_LIMIT:
             return rows
         if len(regions) == 1:
@@ -792,6 +666,8 @@ def fetch_shopify_daily_city_sessions_via_shopifyql(
             f"✅ ShopifyQL daily city sessions received {len(rows)} raw rows, aggregated into {len(results)} records"
         )
         return results
+    except BrandRunTimeout:
+        raise
     except Exception as e:
         logger.error(f"❌ ShopifyQL daily city sessions exception: {e}")
         return []
@@ -859,6 +735,8 @@ def fetch_shopify_hourly_city_sessions_via_shopifyql(
             f"✅ ShopifyQL hourly city sessions received {len(rows)} raw rows, aggregated into {len(results)} records"
         )
         return results
+    except BrandRunTimeout:
+        raise
     except Exception as e:
         logger.error(f"❌ ShopifyQL hourly city sessions exception: {e}")
         return []
