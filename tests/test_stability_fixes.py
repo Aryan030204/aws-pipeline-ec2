@@ -310,7 +310,7 @@ class MongoClientTimeoutTests(unittest.TestCase):
         with mock.patch("pymongo.MongoClient") as client_cls:
             mongo_util.make_mongo_client("mongodb://x", tz_aware=True)
         kwargs = client_cls.call_args.kwargs
-        self.assertEqual(kwargs["socketTimeoutMS"], 30000)
+        self.assertEqual(kwargs["socketTimeoutMS"], 120000)
         self.assertEqual(kwargs["connectTimeoutMS"], 10000)
         self.assertEqual(kwargs["serverSelectionTimeoutMS"], 10000)
         self.assertTrue(kwargs["tz_aware"])

@@ -21,13 +21,13 @@ def _env_ms(name: str, default: int) -> int:
 def mongo_timeout_kwargs() -> Dict[str, int]:
     return {
         "connectTimeoutMS": _env_ms("MONGO_CONNECT_TIMEOUT_MS", 10000),
-        "socketTimeoutMS": _env_ms("MONGO_SOCKET_TIMEOUT_MS", 30000),
+        "socketTimeoutMS": _env_ms("MONGO_SOCKET_TIMEOUT_MS", 120000),
         "serverSelectionTimeoutMS": _env_ms("MONGO_SERVER_SELECTION_TIMEOUT_MS", 10000),
     }
 
 
 def mongo_query_max_time_ms() -> int:
-    return _env_ms("MONGO_QUERY_MAX_TIME_MS", 30000)
+    return _env_ms("MONGO_QUERY_MAX_TIME_MS", 120000)
 
 
 def make_mongo_client(uri: str, **extra: Any):
