@@ -637,8 +637,10 @@ def _ensure_returns_fact_impl(cursor, connection) -> bool:
     check_cursor = None
     try:
         _drain_unread_result(connection)
-        check_cursor = connection.cursor(buffered=True, dictionary=True)
-        ok = _run_returns_fact_checks(check_cursor)
+        # A connection that cannot open a cursor of its own (no cursor() factory) runs the checks on the given one.
+        if callable(getattr(connection, "cursor", None)):
+            check_cursor = connection.cursor(buffered=True, dictionary=True)
+        ok = _run_returns_fact_checks(check_cursor if check_cursor is not None else cursor)
         connection.commit()
         return ok
     except Exception as e:
