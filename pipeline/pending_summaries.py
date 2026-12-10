@@ -14,8 +14,9 @@ kind: 'standard' (every summary except RTO) or 'rto' (rto_summary, which is keye
 
 import os
 import threading
-from typing import Iterable, List, Set
+from typing import Iterable, List, Optional, Set
 
+from pipeline import alerts
 from pipeline.state import logger
 
 KINDS = ("standard", "rto")
@@ -93,8 +94,18 @@ def take_pending(cursor, connection, brand_index: int, kind: str) -> List[str]:
     return found
 
 
-def settle(cursor, connection, brand_index: int, dates: Iterable[str], kind: str, succeeded: bool, brand_name: str) -> None:
-    """After the rebuild: forget the dates (success), or keep them with attempts + 1 (failure)."""
+def settle(
+    cursor,
+    connection,
+    brand_index: int,
+    dates: Iterable[str],
+    kind: str,
+    succeeded: bool,
+    brand_name: str,
+    failed_names: Optional[Iterable[str]] = None,
+) -> None:
+    """After the rebuild: forget the dates (success), or keep them with attempts + 1 (failure). Dates dropped after
+    the last attempt raise a SUMMARY_DATES_DROPPED alert (`failed_names`: the summaries that failed this run)."""
     cleaned = _clean(dates)
     if not cleaned:
         return
@@ -128,3 +139,16 @@ def settle(cursor, connection, brand_index: int, dates: Iterable[str], kind: str
             (kind, max_attempts()),
         )
     connection.commit()
+    if given_up:
+        ordered = sorted(given_up)
+        shown = ", ".join(ordered[:10]) + (f" (+{len(ordered) - 10} more)" if len(ordered) > 10 else "")
+        names = ", ".join(n for n in (failed_names or []) if n) or "unknown"
+        alerts.report(
+            alerts.SUMMARY_DATES_DROPPED,
+            brand=brand_name,
+            component=f"summaries_{kind}",
+            error_message=(
+                f"{len(ordered)} {kind} summary date(s) failed {max_attempts()} attempts and are no longer retried: "
+                f"{shown}. Failing summaries this run: {names}. Rebuild these dates by hand."
+            ),
+        )

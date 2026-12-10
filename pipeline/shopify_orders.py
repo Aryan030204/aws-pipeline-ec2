@@ -80,6 +80,15 @@ def parse_retry_after(raw: Optional[str], default: float = 2.0) -> float:
     return min(60.0, max(1.0, value))
 
 
+def describe_fetch_exception(e: BaseException) -> str:
+    """What kind of failure ended an order fetch, for alerts and run errors (no HTTP status: none was received)."""
+    if isinstance(e, (asyncio.TimeoutError, TimeoutError)):
+        return "timeout"
+    if isinstance(e, (aiohttp.ClientError, OSError)):
+        return f"network error: {type(e).__name__}"
+    return f"error: {type(e).__name__}: {str(e)[:200]}"
+
+
 async def fetch_orders_async(
     api_base_url: str,
     access_token: str,
@@ -148,6 +157,7 @@ async def fetch_orders_async(
                             logger.error(f"Error fetching orders: {message}")
                             if status is not None:
                                 status["complete"] = False
+                                status["failure"] = f"HTTP 429 (rate limited {consecutive_429} times in a row)"
                             if strict:
                                 raise OrderFetchIncomplete(message)
                             break
@@ -162,6 +172,7 @@ async def fetch_orders_async(
                         logger.error(f"Failed to fetch data: {response.status}")
                         if status is not None:
                             status["complete"] = False
+                            status["failure"] = f"HTTP {response.status}"
                         if strict:
                             raise OrderFetchIncomplete(
                                 f"Shopify returned HTTP {response.status} after {len(order_list)} order(s)"
@@ -191,6 +202,7 @@ async def fetch_orders_async(
                 logger.error(f"Error fetching orders: {e}")
                 if status is not None:
                     status["complete"] = False
+                    status["failure"] = describe_fetch_exception(e)
                 if strict:
                     raise OrderFetchIncomplete(
                         f"order fetch failed after {len(order_list)} order(s): {e}"

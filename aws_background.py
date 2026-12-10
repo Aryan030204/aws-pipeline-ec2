@@ -136,7 +136,9 @@ from pipeline.state import (
     _db_context,
     _db_connection_metrics,
     http_session,
+    discovery_status,
 )
+from pipeline import alerts
 from pipeline.schema_migrations import (
     ensure_user_agent_column,
     ensure_landing_page_columns,
@@ -691,10 +693,12 @@ def fetch_active_brands() -> Dict[str, str]:
     Fetch active brand ID-to-name mapping from the brands API via GET.
     Returns dict like {"1": "PTS", "2": "BBB", ...} where keys are brand_ids.
     """
+    discovery_status["error"] = ""  # the reason, when the brand list could not be fetched (see pipeline/alerts.py)
     if not GET_BRANDS_API or not PIPELINE_AUTH_HEADER:
         logger.error(
             "❌ GET_BRANDS_API or PIPELINE_AUTH_HEADER not set in environment."
         )
+        discovery_status["error"] = "GET_BRANDS_API or PIPELINE_AUTH_HEADER is not set"
         return {}
 
     headers = {"x-pipeline-key": PIPELINE_AUTH_HEADER}
@@ -707,11 +711,14 @@ def fetch_active_brands() -> Dict[str, str]:
             logger.error(
                 f"❌ Active brands API returned unexpected type: {type(active_brands)}"
             )
+            discovery_status["error"] = f"brands API returned an unexpected type: {type(active_brands).__name__}"
             return {}
         logger.error(f"❌ Failed to fetch active brands: {resp.status_code}")
+        discovery_status["error"] = f"brands API returned HTTP {resp.status_code}"
         return {}
     except Exception as e:
         logger.error(f"❌ Brand discovery API error: {e}")
+        discovery_status["error"] = f"brands API request failed: {type(e).__name__}: {str(e)[:200]}"
         return {}
 
 
@@ -1159,6 +1166,7 @@ def initialize_brand_configs():
                 continue
     else:
         logger.info("📡 [PROD_MODE] Discovering active brands via API...")
+        discovery_status["failed_brands"].clear()
         active_brands = fetch_active_brands()
         logger.info(f"🔍 Active brands: {active_brands}")
 
@@ -1168,6 +1176,9 @@ def initialize_brand_configs():
             )
             config = fetch_brand_config(brand_id_key)
             if not config:
+                discovery_status["failed_brands"][str(brand_tag_value)] = (
+                    f"tenant config could not be fetched (brand_id={brand_id_key}; see the log for the HTTP error)"
+                )
                 continue
             if not is_brand_config_active(config):
                 logger.info(
@@ -1221,12 +1232,25 @@ def initialize_brand_configs():
                     verify_identity,
                     config.get("store_timezone"),
                 )
+                if brand_idx not in active_brand_indices:
+                    # _setup_brand_infra logged why (engine / pool / startup DB test) and left the brand out.
+                    discovery_status["failed_brands"][str(brand_name)] = (
+                        "database setup failed at startup (engine, pool or connection test; see the log)"
+                    )
             except RDSProxyValidationError:
                 raise
             except Exception as e:
                 logger.error(f"❌ API config error for {brand_tag_value}: {e}")
+                discovery_status["failed_brands"][str(brand_tag_value)] = (
+                    f"tenant config is unusable: {type(e).__name__}: {str(e)[:200]}"
+                )
                 continue
 
+    # Discovery failed when the brand list itself could not be fetched, or when brands were listed but not a single one
+    # could be set up. An empty list returned successfully is judged against the schedule in report_discovery_outcome.
+    discovery_status["ok"] = not discovery_status.get("error") and not (
+        not active_brand_indices and discovery_status["failed_brands"]
+    )
     logger.info(f"✅ Active brands initialized: {active_brand_indices}")
     logger.info(
         f"SQLAlchemy pool mode: pool_size={SQLALCHEMY_POOL_SIZE} "
@@ -1238,6 +1262,43 @@ def initialize_brand_configs():
     logger.info(f"RDS Proxy enforcement: {'enabled' if REQUIRE_RDS_PROXY and not TEST_MODE else 'disabled'}")
     logger.info(f"Startup connection test: {'enabled' if DB_TEST_ON_STARTUP else 'disabled'}")
     log_db_connection_metrics("DB_CONNECTION_METRICS_STARTUP")
+
+
+def report_discovery_outcome(brands_cron_map: dict) -> None:
+    """Startup only (called from __main__ of the orders pipeline, not by the workers that also run
+    initialize_brand_configs): sends a DISCOVERY_FAILED alert when the pipeline cannot know which brands to process.
+    Never raises."""
+    try:
+        if TEST_MODE:
+            return
+        scheduled = sorted(brands_cron_map or {})
+        if discovery_status.get("ok") is not False and not active_brand_indices and scheduled and SELF_RUN:
+            # The brand list came back empty although BRANDS_CRON_MAP schedules brands: nothing will be processed.
+            discovery_status["ok"] = False
+            discovery_status["error"] = discovery_status.get("error") or (
+                f"brands API returned no active brands, but BRANDS_CRON_MAP schedules brands {scheduled}"
+            )
+        if discovery_status.get("ok") is False:
+            failed = discovery_status.get("failed_brands") or {}
+            reason = discovery_status.get("error") or "no brand config could be loaded: " + "; ".join(
+                f"{b}: {why}" for b, why in sorted(failed.items())
+            )
+            alerts.report(
+                alerts.DISCOVERY_FAILED,
+                component="brand_list",
+                run_id="startup",
+                error_message=f"{reason} - the pipeline is running but processing 0 brands until it is restarted",
+            )
+        for brand, why in sorted((discovery_status.get("failed_brands") or {}).items()):
+            alerts.report(
+                alerts.DISCOVERY_FAILED,
+                brand=brand,
+                component="brand_config",
+                run_id="startup",
+                error_message=f"{why} - this brand is not processed until the pipeline is restarted",
+            )
+    except Exception as e:
+        logger.error(f"Could not evaluate brand discovery for alerts: {type(e).__name__}: {e}")
 
 
 BACKFILL_STARTUP_JOB_ID = "backfill_startup_run"
@@ -1310,6 +1371,7 @@ if __name__ == "__main__":
     # A brand not in the map is not scheduled and runs only via POST /trigger.
     brands_cron_map = _parse_brands_cron_map()
     brand_cron_groups = _group_brands_by_cron(brands_cron_map)
+    report_discovery_outcome(brands_cron_map)
 
     # SELF_RUN=false: no automatic jobs at all - manual /trigger schedules its own one-off job per call
     # (see pipeline/orchestration.py's manual_trigger). BACKFILL_MODE=true: one immediate run, no recurring ticks.

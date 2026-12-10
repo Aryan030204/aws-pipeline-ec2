@@ -79,6 +79,9 @@ sqlalchemy_engines: Dict[int, Any] = {}
 mysql_connector_pools: Dict[int, Any] = {}
 active_brand_indices: List[int] = []  # only brands with valid configs/engines
 brand_rto_tags_by_index: Dict[int, str] = {}
+# Outcome of brand discovery (initialize_brand_configs), for alerts and /health. ok: None = not run yet, True/False.
+# error: why the brand list could not be fetched ("" = fetched); failed_brands: brand -> why its config was dropped.
+discovery_status: Dict[str, Any] = {"ok": None, "error": "", "failed_brands": {}}
 
 # ---- App/scheduler singletons ----
 scheduler = BackgroundScheduler(timezone=IST)

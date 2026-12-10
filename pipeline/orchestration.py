@@ -32,6 +32,7 @@ from pipeline.state import (
     http_session,
     _db_context,
     _last_logs_handler,
+    discovery_status,
 )
 from pipeline.db import (
     brand_run_connection,
@@ -47,7 +48,7 @@ from pipeline.notifications import (
     trigger_cache_pipeline,
     trigger_utm_pipeline,
 )
-from pipeline import app_channels, mem_probe, pending_summaries
+from pipeline import alerts, app_channels, mem_probe, pending_summaries
 from pipeline.run_deadline import (
     BrandRunControl,
     BrandRunTimeout,
@@ -329,6 +330,16 @@ def update_sessions_summary(
     except Exception as e:
         logger.error(f"❌ Error updating sessions for {brand_name}: {e}")
         traceback.print_exc()
+        if not isinstance(e, BrandRunTimeout):  # the time limit is reported by the orchestrator, not as a sessions error
+            # Recorded in the brand's errors (it used to be logged only, so the brand still showed as a success).
+            problems.append(f"sessions: {e}")
+            kind = alerts.classify_exception(e)
+            alerts.report(
+                kind if kind == alerts.DB_FAILURE else alerts.BRAND_FAILED,
+                brand=brand_name,
+                component="sessions",
+                error_message=f"sessions sync failed: {type(e).__name__}: {e}",
+            )
         return {"sessions_synced": 0, "atc_sessions_synced": 0, "errors": problems}
 
     return {"sessions_synced": sessions_synced, "atc_sessions_synced": atc_sessions_synced, "errors": problems}
@@ -363,6 +374,7 @@ class _WindowResult(NamedTuple):
     affected_dates: Set[str]
     rto_affected_dates: Set[str]
     product_units: Any  # (pair_window_qty, product_window_qty) or None
+    failure: Optional[str] = None  # why the Shopify fetch ended early ("HTTP 401", "timeout", ...), when it did
 
 
 class _OrderStreamTotals(NamedTuple):
@@ -439,7 +451,7 @@ def _fetch_and_load_window(
         # The incremental watermark is MAX(created_at / updated_at) of the table, so the pages of an incomplete window
         # must not be loaded: they could move it past orders that were never fetched. Dropping them keeps the watermark
         # at the end of the last complete window, and the next run retries from there.
-        return _WindowResult(False, True, 0, set(), set(), None)
+        return _WindowResult(False, True, 0, set(), set(), None, status.get("failure"))
 
     if not orders_list:
         logger.info(f"No new {process['type']} orders to process for {brand_name} ({label})")
@@ -647,12 +659,19 @@ def _process_order_stream(
             learned=learned,
         )
         if not result.complete:
+            reason = f" ({result.failure})" if result.failure else ""
             message = (
-                f"{process['type']} orders: Shopify fetch incomplete at {label}; nothing was loaded for it and the "
-                "remaining windows were not fetched (the next run resumes from the last loaded order)"
+                f"{process['type']} orders: Shopify fetch incomplete at {label}{reason}; nothing was loaded for it and "
+                "the remaining windows were not fetched (the next run resumes from the last loaded order)"
             )
             logger.error(f"[{brand_name}] {message}")
             errors.append(message)
+            alerts.report(
+                alerts.SHOPIFY_API_FAILURE,
+                brand=brand_name,
+                component=f"orders_{process['type'].lower()}",
+                error_message=f"Shopify order fetch failed after retries{reason}: {message}",
+            )
             break
         total_orders += result.orders
         affected_dates.update(result.affected_dates)
@@ -667,6 +686,10 @@ def _process_order_stream(
             except Exception as e:
                 logger.error(f"[{brand_name}] could not record pending summary dates: {e}")
                 errors.append(f"pending summary dates: {e}")
+                alerts.report(
+                    alerts.DB_FAILURE, brand=brand_name, component="summaries",
+                    error_message=f"could not record pending summary dates: {e}",
+                )
         if result.product_units is not None:
             if product_units is None:
                 product_units = ({}, {})
@@ -676,6 +699,10 @@ def _process_order_stream(
             message = f"{process['type']} orders: load failed at {label}; later windows were not processed"
             logger.error(f"[{brand_name}] {message}")
             errors.append(message)
+            alerts.report(
+                alerts.DB_FAILURE, brand=brand_name, component="orders_load",
+                error_message=f"{message} (the database load failed - see the log for the SQL error)",
+            )
             break
 
     if product_units is not None:
@@ -864,6 +891,10 @@ def _process_single_brand_body(brand_index: int, job_id: Optional[str] = None) -
     except Exception as e:
         logger.error(f"[{brand_name}] could not read pending summary dates: {e}")
         errors.append(f"pending summary dates: {e}")
+        alerts.report(
+            alerts.DB_FAILURE, brand=brand_name, component="summaries",
+            error_message=f"could not read pending summary dates: {e}",
+        )
     retried_std = set(pending_std) - affected_dates
     retried_rto = set(pending_rto) - rto_affected_dates
     if retried_std or retried_rto:
@@ -895,19 +926,29 @@ def _process_single_brand_body(brand_index: int, job_id: Optional[str] = None) -
         failed_summaries = list(getattr(summary_result, "failed", []) or [])
         if failed_summaries:
             errors.append(f"summaries failed: {', '.join(failed_summaries)} (dates kept for retry next run)")
+            alerts.report(
+                alerts.DB_FAILURE, brand=brand_name, component="summaries",
+                error_message=f"summary rebuild failed: {', '.join(failed_summaries)} (dates kept for retry next run)",
+            )
         try:
             with get_db_cursor(brand_index) as (cursor, connection):
                 pending_summaries.settle(
                     cursor, connection, brand_index, summary_dates, "standard",
                     succeeded=not getattr(summary_result, "standard_failed", False), brand_name=brand_name,
+                    failed_names=failed_summaries,
                 )
                 pending_summaries.settle(
                     cursor, connection, brand_index, summary_rto_dates, "rto",
                     succeeded=not getattr(summary_result, "rto_failed", False), brand_name=brand_name,
+                    failed_names=failed_summaries,
                 )
         except Exception as e:
             logger.error(f"[{brand_name}] could not update pending summary dates: {e}")
             errors.append(f"pending summary dates: {e}")
+            alerts.report(
+                alerts.DB_FAILURE, brand=brand_name, component="summaries",
+                error_message=f"could not update pending summary dates: {e}",
+            )
     else:
         logger.info(
             f"✔️ No order-based summary updates needed for {brand_name} (no affected dates)"
@@ -1148,9 +1189,17 @@ def _run_brands(
                 message = "skipped: this brand's previous run is still running (it was cut off and has not exited yet)"
                 logger.warning(f"⏭️ BRAND_SKIPPED brand={name_of(idx)}: {message}")
                 metrics.append(_empty_brand_metrics(idx, name_of(idx), success=False, error_message=message))
+                # Only happens after that brand was cut off, so its BRAND_TIMEOUT alert is already active: this just
+                # counts another occurrence (no new Slack message) and keeps it active until the brand completes.
+                alerts.report(
+                    alerts.BRAND_TIMEOUT, brand=name_of(idx), component="brand_run", run_id=job_id,
+                    error_message=f"brand still stuck: {message}",
+                )
+                alerts.finish_brand(name_of(idx), completed=False)
                 continue
             control = BrandRunControl(timeout_s)
             active[idx] = control
+            alerts.begin_brand(name_of(idx))
             threading.Thread(
                 target=_brand_thread,
                 args=(idx, job_id, control, done),
@@ -1169,10 +1218,20 @@ def _run_brands(
                 e = outcome["error"]
                 logger.error(f"❌ Failed processing brand {name}: {e}\n{outcome.get('traceback', '')}")
                 metrics.append(_empty_brand_metrics(idx, name, success=False, error_message=str(e)))
+                kind = alerts.classify_exception(e)
+                alerts.report(
+                    kind,
+                    brand=name,
+                    component={alerts.DB_FAILURE: "db", alerts.SHOPIFY_API_FAILURE: "orders"}.get(kind, "brand_run"),
+                    run_id=job_id,
+                    error_message=f"{type(e).__name__}: {e}",
+                )
+                alerts.finish_brand(name, completed=False)
             else:
                 if isinstance(outcome.get("result"), dict):
                     metrics.append(outcome["result"])
                 logger.info(f"✅ Successfully completed brand: {name}")
+                alerts.finish_brand(name, completed=True)
             log_db_connection_metrics(f"DB_CONNECTION_METRICS_BRAND_FUTURE_DONE brand={name}")
 
         for idx, control in list(active.items()):
@@ -1185,7 +1244,21 @@ def _run_brands(
                 cut = _empty_brand_metrics(idx, name, success=False, error_message=message)
                 cut["duration_seconds"] = round(control.elapsed(), 2)
                 metrics.append(cut)
+                alerts.report(
+                    alerts.BRAND_TIMEOUT, brand=name, component="brand_run", run_id=job_id, error_message=message,
+                )
+                alerts.finish_brand(name, completed=False)
     return metrics
+
+
+def _run_outcome(brand_run_metrics: List[Dict[str, Any]]) -> str:
+    """'empty' (no brand ran), 'success' (every brand succeeded), 'failed' (none did) or 'partial'."""
+    if not brand_run_metrics:
+        return "empty"
+    ok = sum(1 for m in brand_run_metrics if m.get("success", False))
+    if ok == len(brand_run_metrics):
+        return "success"
+    return "failed" if ok == 0 else "partial"
 
 
 def _execute_pipeline_run(target_indices: List[int], run_id: Optional[str] = None) -> None:
@@ -1200,6 +1273,9 @@ def _execute_pipeline_run(target_indices: List[int], run_id: Optional[str] = Non
     """
     succeeded = False
     failure_exception: Optional[Exception] = None
+    # Where the run is, for a RUN_ABORTED alert if it fails before/around the brand workers.
+    stage = "run"
+    stage_brand: Optional[str] = None
 
     job_start_time = aws_background.now_ist()
     job_id = f"job-{uuid.uuid4().hex[:8]}"
@@ -1249,7 +1325,9 @@ def _execute_pipeline_run(target_indices: List[int], run_id: Optional[str] = Non
         # backfill mode target_indices is already filtered to the backfill
         # brands, so only those brands are checked.
         logger.info("🧱 Running serial preflight schema migrations before brand workers...")
+        stage = "preflight"
         for idx in target_indices:
+            stage_brand = os.environ.get(f"BRAND_NAME_{idx}", f"Brand_{idx}")
             try:
                 run_brand_preflight_schema_migrations(idx)
             except Exception as e:
@@ -1257,6 +1335,8 @@ def _execute_pipeline_run(target_indices: List[int], run_id: Optional[str] = Non
                 logger.error(f"❌ Preflight schema migration failed for {brand_name}: {e}")
                 traceback.print_exc()
                 raise
+            alerts.recover(alerts.RUN_ABORTED, stage_brand, "preflight")
+        stage, stage_brand = "run", None
 
         # Cap per-run concurrency to protect RDS I/O. The per-brand pipeline is
         # heavy (multi-table JOINs, summary rebuilds, session upserts); running
@@ -1275,6 +1355,14 @@ def _execute_pipeline_run(target_indices: List[int], run_id: Optional[str] = Non
         brand_run_metrics = _run_brands(target_indices, job_id, max_workers, timeout_s)
 
         logger.info("🏁 All brand worker threads have returned (or were cut off).")
+
+        # The run's real outcome (`succeeded` below only means "the run executed"; it keeps driving the manager
+        # webhooks exactly as before). Failed brands are alerted individually by _run_brands.
+        outcome = _run_outcome(brand_run_metrics)
+        failed_names = [m.get("brand_name") for m in brand_run_metrics if not m.get("success", False)]
+        log = logger.info if outcome in ("success", "empty") else logger.error
+        log(f"RUN_OUTCOME job_id={job_id} outcome={outcome} brands={len(brand_run_metrics)} failed={failed_names}")
+        alerts.recover(alerts.RUN_ABORTED, None, "run")
 
         end = aws_background.now_ist()
         dur = (end - job_start_time).total_seconds()
@@ -1301,6 +1389,16 @@ def _execute_pipeline_run(target_indices: List[int], run_id: Optional[str] = Non
         logger.error(f"❌ PIPELINE FAILED with error: {e}")
         traceback.print_exc()
         failure_exception = e
+        alerts.report(
+            alerts.RUN_ABORTED,
+            brand=stage_brand,
+            component=stage,
+            run_id=f"{job_id} (manager run {run_id})" if run_id else job_id,
+            error_message=(
+                f"[{_derive_error_code(e)}] {type(e).__name__}: {e}"
+                + (" - no brand in this run was processed" if stage == "preflight" else "")
+            ),
+        )
     finally:
         if run_id and succeeded and aws_background.MANAGER_COMPLETED_ENDPOINT:
             try:
@@ -1353,6 +1451,19 @@ def _run_brand_group(brand_indices: List[int]):
 
     def _run() -> None:
         target_indices = [i for i in active_brand_indices if i in brand_index_set]
+        if brand_index_set and not target_indices and discovery_status.get("ok") is False:
+            # Brands are scheduled for this group but none is active, because discovery failed at startup: the
+            # pipeline is silently processing nothing. Counted on the startup DISCOVERY_FAILED alert (no repeat).
+            missing = sorted(brand_index_set)
+            logger.error(f"DISCOVERY_FAILED: scheduled brands {missing} are not active (brand discovery failed at startup)")
+            alerts.report(
+                alerts.DISCOVERY_FAILED,
+                component="brand_list",
+                error_message=(
+                    f"scheduled brands {missing} are not being processed: "
+                    f"{discovery_status.get('error') or 'no brand config could be loaded'}"
+                ),
+            )
         _execute_pipeline_run(target_indices, run_id=None)
 
     return _run
@@ -1445,4 +1556,15 @@ def manual_trigger():
 
 @app.route("/health", methods=["GET"])
 def health_check():
+    if discovery_status.get("ok") is False:
+        return (
+            jsonify(
+                {
+                    "status": "degraded",
+                    "reason": "brand discovery failed",
+                    "timestamp": datetime.now(IST).isoformat(),
+                }
+            ),
+            503,
+        )
     return jsonify({"status": "healthy", "timestamp": datetime.now(IST).isoformat()}), 200

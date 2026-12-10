@@ -218,17 +218,17 @@ class FetchStatusTests(unittest.TestCase):
         self.assertEqual(status, {"complete": True})
 
     def test_a_non_strict_early_end_is_reported_and_still_returns_the_pages_it_got(self):
-        for failure in (_Resp(500), ConnectionError("reset")):
+        for failure, reason in ((_Resp(500), "HTTP 500"), (ConnectionError("reset"), "network error: ConnectionError")):
             status = {}
             orders = run_fetch([_Resp(200, [{"id": 1}], NEXT), failure], status=status)
-            self.assertEqual(status, {"complete": False})
+            self.assertEqual(status, {"complete": False, "failure": reason})  # the reason feeds the run errors/alerts
             self.assertEqual([o["id"] for o in orders], [1])  # the caller (not the fetch) decides to drop them
 
     def test_a_strict_failure_still_raises_and_reports_incomplete(self):
         status = {}
         with self.assertRaises(so.OrderFetchIncomplete):
             run_fetch([_Resp(200, [{"id": 1}], NEXT), _Resp(500)], strict=True, status=status)
-        self.assertEqual(status, {"complete": False})
+        self.assertEqual(status, {"complete": False, "failure": "HTTP 500"})
 
     def test_status_is_optional(self):
         self.assertEqual([o["id"] for o in run_fetch([_Resp(200, [{"id": 1}])])], [1])

@@ -99,6 +99,9 @@ Other important flags:
 | `PIPELINE_METRICS_SHEET_ID` | The destination spreadsheet's ID (the long id in its URL) |
 | `GOOGLE_SHEETS_SERVICE_ACCOUNT_FILE` | Path to a service-account JSON key file, mounted into the container. Use this **or** the next var, not both |
 | `GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON_B64` | The same service-account JSON key, base64-encoded, as an env var instead of a mounted file |
+| `SLACK_ALERTS_WEBHOOK_URL` | Slack Incoming Webhook for critical pipeline alerts (see "Critical alerts" below). Unset = alerts are only logged. A secret: keep it in `.env` only |
+| `SLACK_ALERTS_SWITCH` | `true` (default) = send critical alerts to Slack; `false` = never call Slack (alerts are still logged) |
+| `ALERT_ENV_LABEL` | Optional label shown in each alert, e.g. `production` / `staging` |
 
 ### Backfill windows (`BACKFILL_MODE`)
 
@@ -144,6 +147,22 @@ One-time setup:
 3. Share your destination spreadsheet with the service account's email (found in the JSON key, `client_email`) as **Editor**.
 4. Set `PIPELINE_METRICS_SHEET_ID` (from the spreadsheet's URL) and either `GOOGLE_SHEETS_SERVICE_ACCOUNT_FILE` or `GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON_B64`.
 
+### Critical alerts (Slack)
+
+`pipeline/alerts.py` sends critical operational failures to `SLACK_ALERTS_WEBHOOK_URL`. It is separate from the QStash business alerts (`ALERTS_WEBHOOK_URL`).
+
+| Alert | When |
+|---|---|
+| `BRAND_FAILED` | A brand's run crashed, or its sessions step failed |
+| `BRAND_TIMEOUT` | A brand hit `BRAND_RUN_TIMEOUT_S` and was cut off (a later `BRAND_SKIPPED` of that brand counts on the same alert) |
+| `DB_FAILURE` | A brand's run ended on a database error, or its orders load / summary rebuild / pending-date bookkeeping failed |
+| `SHOPIFY_API_FAILURE` | The Shopify order fetch gave up after its retries; the alert carries the HTTP status (`HTTP 401`, `HTTP 503`, ...) or `timeout` / `network error` |
+| `RUN_ABORTED` | A whole run failed before its brands ran, e.g. a preflight schema migration error |
+| `DISCOVERY_FAILED` | At startup, the brand list or a brand's config could not be loaded, so brands are not being processed until a restart. `/health` returns 503 when no brand could be discovered |
+| `SUMMARY_DATES_DROPPED` | Summary dates failed `PENDING_SUMMARY_MAX_ATTEMPTS` times and are no longer retried (rebuild them by hand) |
+
+Each failure (type + brand + component) is sent **once**; repeats are only counted. When the same brand later completes a run without it, one `✅ RECOVERED` message is sent. Delivery is best effort: a background thread posts to Slack with a 5 s timeout, and a Slack outage, a full queue or a bad URL is logged and never affects the pipeline. Alert state is in memory, so a restart forgets it. Failures of the UTM / referrer / traffic split / bundle steps are not alerted (they stay in the run metrics sheet). Log lines: `ALERT_EMITTED`, `ALERT_DEDUPED`, `ALERT_RECOVERED`, `ALERT_QUEUE_FULL`, `ALERT_SLACK_FAILED`, `RUN_OUTCOME`. Container/process death, OOM and host failure cannot be alerted from inside the app and need external monitoring.
+
 ## Running it locally
 
 ```bash
@@ -172,7 +191,7 @@ curl -X POST http://localhost:5000/trigger \
 
 | Endpoint | Method | Purpose |
 |---|---|---|
-| `/health` | GET | Basic liveness check, returns `{"status": "healthy", ...}` |
+| `/health` | GET | Liveness check, returns `{"status": "healthy", ...}`; HTTP 503 `{"status": "degraded", ...}` when brand discovery failed at startup |
 | `/trigger` | POST | Runs the pipeline immediately. Requires an `x-pipeline-key` header and a JSON body with a `runId`. Optional `brandIds` (a list, or a single `brandId`) restricts the run to just those brands, independent of `BRANDS_CRON_MAP` grouping - omitted, it runs every active brand as before |
 
 ## Deployment
