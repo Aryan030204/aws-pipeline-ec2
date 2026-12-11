@@ -2,8 +2,10 @@
 
 import os
 import queue
+import sys
 import threading
 import time
+import types
 import unittest
 from unittest import mock
 from unittest.mock import MagicMock
@@ -14,7 +16,12 @@ import mysql.connector
 from pipeline import alerts, orchestration, pending_summaries
 from pipeline.state import discovery_status
 
-SLACK_ENV = {"SLACK_ALERTS_WEBHOOK_URL": "https://hooks.example.invalid/T/B/X", "SLACK_ALERTS_SWITCH": "true"}
+# Email off unless a test turns it on: a local .env (loaded by aws_background) must not enable it here.
+SLACK_ENV = {
+    "SLACK_ALERTS_WEBHOOK_URL": "https://hooks.example.invalid/T/B/X",
+    "SLACK_ALERTS_SWITCH": "true",
+    "EMAIL_ALERTS_SWITCH": "false",
+}
 
 
 class AlertTestCase(unittest.TestCase):
@@ -30,13 +37,17 @@ class AlertTestCase(unittest.TestCase):
         worker.start()
         self.addCleanup(worker.stop)
 
-    def queued(self):
+    def queued_items(self):
         items = []
         while True:
             try:
                 items.append(alerts._queue.get_nowait())
             except queue.Empty:
                 return items
+
+    def queued(self):
+        """The Slack text of each queued notification."""
+        return [item.slack_text for item in self.queued_items()]
 
 
 class AlertCoreTests(AlertTestCase):
@@ -146,8 +157,12 @@ class AlertIsolationTests(AlertTestCase):
         self.assertEqual(post.call_args.kwargs["timeout"], alerts.SLACK_TIMEOUT_S)
 
     def test_the_worker_survives_a_failing_send(self):
-        alerts._queue.put_nowait("first")
-        alerts._queue.put_nowait("second")
+        alerts.report(alerts.BRAND_FAILED, brand="A", component="c", error_message="x")
+        alerts.report(alerts.BRAND_FAILED, brand="B", component="c", error_message="y")
+        items = self.queued_items()
+        first, second = (item.slack_text for item in items)
+        for item in items:  # back on the queue for the real worker loop below
+            alerts._queue.put_nowait(item)
         sent = []
 
         def fake_post(url, json, timeout):
@@ -160,7 +175,7 @@ class AlertIsolationTests(AlertTestCase):
             deadline = time.monotonic() + 5
             while len(sent) < 2 and time.monotonic() < deadline:
                 time.sleep(0.01)
-        self.assertEqual(sent, ["first", "second"])
+        self.assertEqual(sent, [first, second])
         self.assertTrue(t.is_alive())
 
     def test_a_full_queue_does_not_block(self):
@@ -412,6 +427,236 @@ class DiscoveryAlertTests(AlertTestCase):
                                   return_value=MagicMock(status_code=200, json=lambda: {"1": "AJMAL"})):
             self.assertEqual(aws_background.fetch_active_brands(), {"1": "AJMAL"})
         self.assertEqual(discovery_status["error"], "")
+
+
+# ---------------------------------------------------------------------------
+# Email (AWS SES) delivery: email first, then Slack, independent of each other. SES is always mocked.
+# ---------------------------------------------------------------------------
+EMAIL_ENV = {
+    "EMAIL_ALERTS_SWITCH": "true",
+    "ALERT_EMAIL_TO": "ops@example.invalid, oncall@example.invalid",
+    "ALERT_EMAIL_FROM": "alerts@example.invalid",
+    "ALERT_ENV_LABEL": "production",
+}
+
+
+class EmailDeliveryTests(AlertTestCase):
+    def setUp(self):
+        super().setUp()
+        env = mock.patch.dict(os.environ, EMAIL_ENV)
+        env.start()
+        self.addCleanup(env.stop)
+        self.ses = MagicMock()
+        self.ses.send_email.return_value = {"MessageId": "m-1"}
+        ses = mock.patch.object(alerts, "_ses_client", return_value=self.ses)
+        ses.start()
+        self.addCleanup(ses.stop)
+        post = mock.patch.object(alerts.requests, "post", return_value=MagicMock(status_code=200))
+        self.post = post.start()
+        self.addCleanup(post.stop)
+        # One parent mock records the order of the two channels.
+        self.calls = MagicMock()
+        self.calls.attach_mock(self.ses.send_email, "email")
+        self.calls.attach_mock(self.post, "slack")
+
+    def deliver_queued(self):
+        items = self.queued_items()
+        for item in items:
+            alerts._deliver(item)
+        return items
+
+    def channel_order(self):
+        return [name for name, _args, _kwargs in self.calls.mock_calls]
+
+    def report_db_failure(self):
+        alerts.report(alerts.DB_FAILURE, brand="AJMAL", component="summaries", run_id="job-1",
+                      error_message="Lost connection to MySQL server during query")
+
+    def test_email_enabled_sends_through_ses_with_the_alert_payload(self):
+        self.report_db_failure()
+        self.deliver_queued()
+        kwargs = self.ses.send_email.call_args.kwargs
+        self.assertEqual(kwargs["Source"], "alerts@example.invalid")
+        self.assertEqual(kwargs["Destination"], {"ToAddresses": ["ops@example.invalid", "oncall@example.invalid"]})
+        self.assertEqual(kwargs["Message"]["Subject"]["Data"], "🚨 [PRODUCTION] DB_FAILURE — AJMAL")
+        body = kwargs["Message"]["Body"]["Text"]["Data"]
+        for part in ("Alert type: DB_FAILURE", "Environment: production", "Brand: AJMAL", "Component: summaries",
+                     "Run: job-1", "Detected:", "Lost connection to MySQL server during query", "Status:"):
+            self.assertIn(part, body)
+
+    def test_email_disabled_never_calls_ses_and_slack_is_still_sent(self):
+        for env in ({"EMAIL_ALERTS_SWITCH": "false"}, {"ALERT_EMAIL_TO": ""}, {"ALERT_EMAIL_FROM": ""}):
+            with self.subTest(env=env), mock.patch.dict(os.environ, env):
+                self.ses.reset_mock()
+                self.post.reset_mock()
+                alerts._reset_for_tests()
+                self.report_db_failure()
+                self.deliver_queued()
+                self.ses.send_email.assert_not_called()
+                self.post.assert_called_once()
+
+    def test_both_channels_succeed_and_email_goes_first(self):
+        self.report_db_failure()
+        self.deliver_queued()
+        self.assertEqual(self.channel_order(), ["email", "slack"])
+
+    def test_email_success_still_sends_slack(self):
+        self.report_db_failure()
+        self.deliver_queued()
+        self.assertTrue(self.ses.send_email.called)
+        self.post.assert_called_once()
+
+    def test_email_failure_still_sends_slack_and_never_raises(self):
+        self.ses.send_email.side_effect = RuntimeError("MessageRejected")
+        self.report_db_failure()
+        with self.assertLogs(alerts.logger, level="ERROR") as logs:
+            self.deliver_queued()  # must not raise
+        self.assertTrue(any("ALERT_EMAIL_FAILED error=RuntimeError" in line for line in logs.output))
+        self.assertFalse(any("oncall@example.invalid" in line for line in logs.output))  # recipients never logged
+        self.post.assert_called_once()
+        self.assertEqual(self.channel_order(), ["email", "slack"])
+
+    def test_an_ses_client_error_code_is_logged(self):
+        error = RuntimeError("rejected")
+        error.response = {"Error": {"Code": "MessageRejected", "Message": "Email address is not verified."}}
+        self.ses.send_email.side_effect = error
+        self.report_db_failure()
+        with self.assertLogs(alerts.logger, level="ERROR") as logs:
+            self.deliver_queued()
+        self.assertTrue(any("code=MessageRejected" in line for line in logs.output))
+        self.post.assert_called_once()
+
+    def test_slack_failure_does_not_affect_the_email(self):
+        for failure in (alerts.requests.exceptions.Timeout("slow"), MagicMock(status_code=500)):
+            with self.subTest(failure=failure):
+                self.ses.reset_mock()
+                if isinstance(failure, Exception):
+                    self.post.side_effect, self.post.return_value = failure, None
+                else:
+                    self.post.side_effect, self.post.return_value = None, failure
+                alerts._reset_for_tests()
+                self.report_db_failure()
+                (item,) = self.queued_items()
+                self.assertTrue(alerts.send_email(item))  # the email result on its own
+                self.ses.reset_mock()
+                alerts._deliver(item)  # and through the worker path: never raises
+                self.ses.send_email.assert_called_once()
+
+    def test_a_recovery_goes_through_both_channels(self):
+        alerts.begin_brand("AJMAL")
+        self.report_db_failure()
+        alerts.finish_brand("AJMAL", completed=False)
+        self.queued_items()  # the original alert
+        alerts.begin_brand("AJMAL")
+        alerts.finish_brand("AJMAL", completed=True)  # recovered
+        (item,) = self.deliver_queued()
+        self.assertTrue(item.recovered)
+        kwargs = self.ses.send_email.call_args.kwargs
+        self.assertEqual(kwargs["Message"]["Subject"]["Data"], "✅ [PRODUCTION] DB_FAILURE RECOVERED — AJMAL")
+        body = kwargs["Message"]["Body"]["Text"]["Data"]
+        for part in ("DB_FAILURE (RECOVERED)", "Failing since:", "1 occurrence(s)", "Recovered:"):
+            self.assertIn(part, body)
+        self.assertIn("✅ RECOVERED", self.post.call_args.kwargs["json"]["text"])
+        self.assertEqual(self.channel_order(), ["email", "slack"])
+
+    def test_deduplicated_reports_notify_each_channel_once(self):
+        for _ in range(5):
+            self.report_db_failure()
+        self.deliver_queued()
+        self.assertEqual(self.ses.send_email.call_count, 1)
+        self.assertEqual(self.post.call_count, 1)
+
+    def test_subject_without_env_label_and_for_all_brands(self):
+        with mock.patch.dict(os.environ, {"ALERT_ENV_LABEL": ""}):
+            alerts.report(alerts.DISCOVERY_FAILED, component="brand_list", error_message="brands API returned HTTP 502")
+            (item,) = self.queued_items()
+            subject, body = alerts.format_email(item)
+        self.assertEqual(subject, "🚨 DISCOVERY_FAILED — ALL BRANDS")
+        self.assertNotIn("Environment:", body)  # not in the payload: not invented
+        self.assertIn("brands API returned HTTP 502", body)
+
+    def test_email_only_still_queues_and_emails(self):
+        with mock.patch.dict(os.environ, {"SLACK_ALERTS_SWITCH": "false"}):
+            self.report_db_failure()
+            self.deliver_queued()
+        self.ses.send_email.assert_called_once()
+        self.post.assert_not_called()
+
+    def test_a_slow_failing_email_never_blocks_or_reaches_the_pipeline(self):
+        def slow_then_fail(**kwargs):
+            time.sleep(1.0)
+            raise TimeoutError("read timeout")
+
+        self.ses.send_email.side_effect = slow_then_fail
+        threading.Thread(target=alerts._worker_loop, daemon=True).start()  # the real worker, on the current queue
+
+        started = time.monotonic()
+        self.report_db_failure()  # what the pipeline calls: must return at once and never raise
+        self.assertLess(time.monotonic() - started, 0.2)
+
+        deadline = time.monotonic() + 10
+        while not self.post.called and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.ses.send_email.assert_called_once()
+        self.post.assert_called_once()  # Slack still delivered after the slow email failed
+        self.assertEqual(self.channel_order(), ["email", "slack"])
+
+
+class SesClientTests(AlertTestCase):
+    """How the SES client is built: region from the env, credentials from the default AWS chain (no keys passed)."""
+
+    def setUp(self):
+        super().setUp()
+        env = mock.patch.dict(os.environ, dict(EMAIL_ENV, AWS_REGION="ap-south-1"))
+        env.start()
+        self.addCleanup(env.stop)
+        self.boto3 = types.ModuleType("boto3")
+        self.boto3.client = MagicMock(name="boto3.client")
+        botocore = types.ModuleType("botocore")
+        botocore_config = types.ModuleType("botocore.config")
+        botocore_config.Config = lambda **kwargs: kwargs  # so the test can read the config back
+        botocore.config = botocore_config
+        modules = mock.patch.dict(
+            sys.modules, {"boto3": self.boto3, "botocore": botocore, "botocore.config": botocore_config}
+        )
+        modules.start()
+        self.addCleanup(modules.stop)
+
+    def test_client_uses_the_region_the_bounded_config_and_the_default_credential_chain(self):
+        client = alerts._ses_client()
+        self.assertIs(client, self.boto3.client.return_value)
+        args, kwargs = self.boto3.client.call_args
+        self.assertEqual(args, ("ses",))
+        self.assertEqual(set(kwargs), {"region_name", "config"})  # no access key / secret / session token
+        self.assertEqual(kwargs["region_name"], "ap-south-1")
+        self.assertEqual(
+            kwargs["config"],
+            {"connect_timeout": 5, "read_timeout": 5, "retries": {"max_attempts": 2, "mode": "standard"}},
+        )
+
+    def test_client_is_created_once_and_reused(self):
+        alerts._ses_client()
+        alerts._ses_client()
+        self.boto3.client.assert_called_once()
+
+    def test_aws_default_region_is_used_when_aws_region_is_unset(self):
+        with mock.patch.dict(os.environ, {"AWS_DEFAULT_REGION": "us-east-1"}):
+            os.environ.pop("AWS_REGION", None)
+            alerts._ses_client()
+        self.assertEqual(self.boto3.client.call_args.kwargs["region_name"], "us-east-1")
+
+    def test_a_client_that_cannot_be_built_fails_the_email_only(self):
+        class NoCredentialsError(Exception):
+            pass
+
+        self.boto3.client.side_effect = NoCredentialsError("Unable to locate credentials")
+        alerts.report(alerts.DB_FAILURE, brand="AJMAL", component="summaries", error_message="x")
+        with mock.patch.object(alerts.requests, "post", return_value=MagicMock(status_code=200)) as post, \
+                self.assertLogs(alerts.logger, level="ERROR") as logs:
+            for item in self.queued_items():
+                alerts._deliver(item)
+        self.assertTrue(any("ALERT_EMAIL_FAILED error=NoCredentialsError" in line for line in logs.output))
+        post.assert_called_once()
 
 
 if __name__ == "__main__":

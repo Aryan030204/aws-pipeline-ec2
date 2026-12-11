@@ -1,7 +1,7 @@
 """
-Critical operational alerts for the orders pipeline, sent to a Slack Incoming Webhook.
+Critical operational alerts for the orders pipeline, delivered by email (AWS SES) and to a Slack Incoming Webhook.
 
-This is the ONLY module that knows about Slack. The rest of the pipeline calls:
+This is the ONLY module that knows about email or Slack. The rest of the pipeline calls:
 
     alerts.report(exception_type, component=..., error_message=..., brand=...)   # a critical failure was detected
     alerts.recover(exception_type, brand, component)                             # that exact failure is resolved
@@ -9,7 +9,9 @@ This is the ONLY module that knows about Slack. The rest of the pipeline calls:
 
 Guarantees:
   * best effort only: no function here ever raises into the caller, and report() never waits on the network
-    (Slack delivery happens on one daemon thread fed by a bounded queue; a full queue drops the alert, logged);
+    (delivery happens on one daemon thread fed by a bounded queue; a full queue drops the alert, logged);
+  * two independent channels per alert, in order: email (SES) first, then Slack. Neither is a fallback for the
+    other: a failure of one is logged and the other is still attempted; delivery results never change alert state;
   * deduplicated: a failure is sent once while it stays unresolved (dedup key = type + brand + component), repeats
     only increase a counter; when it is resolved a single RECOVERED message is sent;
   * in-memory state only: a process restart forgets active alerts (accepted for V1).
@@ -55,6 +57,11 @@ _STATUS_LINE = {
 MAX_ERROR_CHARS = 500
 QUEUE_MAXSIZE = 100
 SLACK_TIMEOUT_S = 5
+# SES client socket timeouts and total attempts. They bound each connect/read, not the wall-clock time of one send
+# (DNS, the first credential lookup and retry backoff come on top): the worker is best effort, the pipeline never waits.
+EMAIL_CONNECT_TIMEOUT_S = 5
+EMAIL_READ_TIMEOUT_S = 5
+EMAIL_MAX_ATTEMPTS = 2
 
 
 # ---- Configuration (read when used, so it can be changed/patched without a reload) ----
@@ -64,6 +71,30 @@ def _webhook_url() -> str:
 
 def _switch_on() -> bool:
     return os.environ.get("SLACK_ALERTS_SWITCH", "true").strip().lower() == "true"
+
+
+def _email_switch_on() -> bool:
+    return os.environ.get("EMAIL_ALERTS_SWITCH", "true").strip().lower() == "true"
+
+
+def _email_to() -> list:
+    return [a.strip() for a in os.environ.get("ALERT_EMAIL_TO", "").split(",") if a.strip()]
+
+
+def _email_from() -> str:
+    return os.environ.get("ALERT_EMAIL_FROM", "").strip()
+
+
+def _slack_enabled() -> bool:
+    return _switch_on() and bool(_webhook_url())
+
+
+def _email_enabled() -> bool:
+    return _email_switch_on() and bool(_email_to()) and bool(_email_from())
+
+
+def _aws_region() -> Optional[str]:
+    return (os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION") or "").strip() or None
 
 
 def _env_label() -> str:
@@ -98,6 +129,16 @@ class AlertEvent:
     detected_at: str
     error_message: str
     dedup_key: str
+
+
+@dataclass
+class Notification:
+    """One queued delivery: the canonical event (source of truth for every channel) plus its Slack rendering."""
+
+    event: AlertEvent
+    slack_text: str
+    recovered: bool = False
+    state: Optional[Dict[str, Any]] = None  # recovery only: {"since", "count"}
 
 
 def classify_exception(exc: BaseException) -> str:
@@ -138,6 +179,8 @@ _disabled_logged = False
 # ---- Dispatcher ----
 _queue: "queue.Queue" = queue.Queue(maxsize=QUEUE_MAXSIZE)
 _worker: Optional[threading.Thread] = None
+_ses = None  # cached SES client, created on first email (see _ses_client)
+_ses_lock = threading.Lock()
 
 
 def report(
@@ -178,7 +221,7 @@ def report(
             f"ALERT_EMITTED type={exception_type} brand={brand or '-'} component={component} "
             f"run_id={event.run_id or '-'} error={event.error_message}"
         )
-        _enqueue(format_alert(event))
+        _enqueue(Notification(event=event, slack_text=format_alert(event)))
     except Exception as e:  # the alert layer must never affect the pipeline
         logger.error(f"ALERT_INTERNAL_ERROR while reporting {exception_type}: {type(e).__name__}: {e}")
 
@@ -233,7 +276,14 @@ def _send_recovery(event: AlertEvent, state: Dict[str, Any]) -> None:
         f"ALERT_RECOVERED type={event.exception_type} brand={event.brand or '-'} component={event.component} "
         f"since={state['since']} occurrences={state['count']}"
     )
-    _enqueue(format_recovery(event, state))
+    _enqueue(
+        Notification(
+            event=event,
+            slack_text=format_recovery(event, state),
+            recovered=True,
+            state={"since": state["since"], "count": state["count"]},
+        )
+    )
 
 
 # ---- Message formatting ----
@@ -275,22 +325,53 @@ def format_recovery(event: AlertEvent, state: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def format_email(item: Notification) -> tuple:
+    """(subject, plain-text body) for one notification, built only from its event (and recovery state)."""
+    event = item.event
+    label = _env_label()
+    tag = f"[{label.upper()}] " if label else ""
+    brand = event.brand or "ALL BRANDS"
+    if item.recovered:
+        subject = f"✅ {tag}{event.exception_type} RECOVERED — {brand}"
+    else:
+        subject = f"{'🛑' if event.severity == 'fatal' else '🚨'} {tag}{event.exception_type} — {brand}"
+
+    lines = [f"Alert type: {event.exception_type}" + (" (RECOVERED)" if item.recovered else "")]
+    if label:
+        lines.append(f"Environment: {label}")
+    lines += [f"Brand: {event.brand or 'all'}", f"Component: {event.component}", f"Pipeline: {event.pipeline}"]
+    if event.run_id:
+        lines.append(f"Run: {event.run_id}")
+    if item.recovered:
+        state = item.state or {}
+        if state.get("since"):
+            lines.append(f"Failing since: {state['since']} ({state.get('count', 1)} occurrence(s))")
+        lines += [f"Recovered: {_now_str()}", "", "Last error before recovery:", event.error_message or "(no message)"]
+    else:
+        lines += [f"Detected: {event.detected_at}", "", "Error:", event.error_message or "(no message)"]
+        status = _STATUS_LINE.get(event.exception_type)
+        if status:
+            lines += ["", f"Status: {status}"]
+    return subject, "\n".join(lines)
+
+
 # ---- Dispatcher ----
-def _enqueue(text: str) -> None:
+def _enqueue(item: Notification) -> None:
     global _disabled_logged
-    if not _switch_on() or not _webhook_url():
+    if not _slack_enabled() and not _email_enabled():
         if not _disabled_logged:
             _disabled_logged = True
             logger.warning(
-                "Slack alerts disabled (SLACK_ALERTS_SWITCH is off or SLACK_ALERTS_WEBHOOK_URL is not set); "
+                "Critical alert delivery disabled (no channel configured: Slack needs SLACK_ALERTS_SWITCH + "
+                "SLACK_ALERTS_WEBHOOK_URL, email needs EMAIL_ALERTS_SWITCH + ALERT_EMAIL_TO + ALERT_EMAIL_FROM); "
                 "alerts are logged only"
             )
         return
     _ensure_worker()
     try:
-        _queue.put_nowait(text)
+        _queue.put_nowait(item)
     except queue.Full:
-        logger.error("ALERT_QUEUE_FULL: Slack alert dropped (the Slack worker is behind or Slack is unreachable)")
+        logger.error("ALERT_QUEUE_FULL: alert dropped (the alert worker is behind, or email/Slack is unreachable)")
 
 
 def _ensure_worker() -> None:
@@ -298,17 +379,81 @@ def _ensure_worker() -> None:
     with _lock:
         if _worker is not None and _worker.is_alive():
             return
-        _worker = threading.Thread(target=_worker_loop, name="slack-alerts", daemon=True)
+        _worker = threading.Thread(target=_worker_loop, name="critical-alerts", daemon=True)
         _worker.start()
 
 
 def _worker_loop() -> None:
     while True:
-        text = _queue.get()
+        item = _queue.get()
         try:
-            send_to_slack(text)
+            _deliver(item)
+        except Exception as e:  # never let one bad item stop the worker
+            logger.error(f"ALERT_INTERNAL_ERROR in alert worker: {type(e).__name__}: {e}")
         finally:
             _queue.task_done()
+
+
+def _deliver(item: Notification) -> None:
+    """Email first, then Slack. Each channel is attempted on its own; one failing never skips the other."""
+    if _email_enabled():
+        try:
+            send_email(item)
+        except Exception as e:  # send_email already never raises; belt and braces
+            logger.error(f"ALERT_EMAIL_FAILED error={type(e).__name__}")
+    if _slack_enabled():
+        try:
+            send_to_slack(item.slack_text)
+        except Exception as e:
+            logger.error(f"ALERT_SLACK_FAILED error={type(e).__name__}")
+
+
+def _ses_client():
+    """The SES client, created once. Credentials come from the default AWS chain (on EC2: the instance role); the
+    region from AWS_REGION / AWS_DEFAULT_REGION. boto3 is imported here, so importing this module never needs it."""
+    global _ses
+    with _ses_lock:
+        if _ses is None:
+            import boto3
+            from botocore.config import Config
+
+            _ses = boto3.client(
+                "ses",
+                region_name=_aws_region(),
+                config=Config(
+                    connect_timeout=EMAIL_CONNECT_TIMEOUT_S,
+                    read_timeout=EMAIL_READ_TIMEOUT_S,
+                    retries={"max_attempts": EMAIL_MAX_ATTEMPTS, "mode": "standard"},
+                ),
+            )
+        return _ses
+
+
+def send_email(item: Notification) -> bool:
+    """One SES send for this notification. Returns True on success; logs and returns False on any failure, never
+    raises. Recipients and credentials are never logged."""
+    if not _email_enabled():
+        return False
+    try:
+        subject, body = format_email(item)
+        resp = _ses_client().send_email(
+            Source=_email_from(),
+            Destination={"ToAddresses": _email_to()},
+            Message={
+                "Subject": {"Data": subject, "Charset": "UTF-8"},
+                "Body": {"Text": {"Data": body, "Charset": "UTF-8"}},
+            },
+        )
+        logger.info(f"ALERT_EMAIL_SENT message_id={(resp or {}).get('MessageId', '-')}")
+        return True
+    except Exception as e:
+        code = ""
+        try:
+            code = (getattr(e, "response", None) or {}).get("Error", {}).get("Code", "")
+        except Exception:
+            pass
+        logger.error(f"ALERT_EMAIL_FAILED error={type(e).__name__}" + (f" code={code}" if code else ""))
+    return False
 
 
 def send_to_slack(text: str) -> bool:
@@ -327,9 +472,11 @@ def send_to_slack(text: str) -> bool:
 
 
 def _reset_for_tests() -> None:
-    global _disabled_logged, _queue
+    global _disabled_logged, _queue, _ses
     with _lock:
         _active.clear()
         _seen_this_run.clear()
     _disabled_logged = False
     _queue = queue.Queue(maxsize=QUEUE_MAXSIZE)
+    with _ses_lock:
+        _ses = None

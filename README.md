@@ -101,7 +101,11 @@ Other important flags:
 | `GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON_B64` | The same service-account JSON key, base64-encoded, as an env var instead of a mounted file |
 | `SLACK_ALERTS_WEBHOOK_URL` | Slack Incoming Webhook for critical pipeline alerts (see "Critical alerts" below). Unset = alerts are only logged. A secret: keep it in `.env` only |
 | `SLACK_ALERTS_SWITCH` | `true` (default) = send critical alerts to Slack; `false` = never call Slack (alerts are still logged) |
-| `ALERT_ENV_LABEL` | Optional label shown in each alert, e.g. `production` / `staging` |
+| `ALERT_ENV_LABEL` | Optional label shown in each alert (Slack and email), e.g. `production` / `staging`; the email subject shows it upper-cased, `[PRODUCTION]` |
+| `EMAIL_ALERTS_SWITCH` | `true` (default) = also email every critical alert through AWS SES; `false` = never call SES |
+| `ALERT_EMAIL_TO` | Alert email recipient(s), comma-separated. Unset = no alert emails |
+| `ALERT_EMAIL_FROM` | Sender address for alert emails; must be a verified identity in SES. Unset = no alert emails |
+| `AWS_REGION` | Region of the SES endpoint used for alert emails (falls back to `AWS_DEFAULT_REGION`). AWS credentials are **not** configured here: boto3 uses the default credential chain (the EC2 instance role) |
 
 ### Backfill windows (`BACKFILL_MODE`)
 
@@ -147,9 +151,9 @@ One-time setup:
 3. Share your destination spreadsheet with the service account's email (found in the JSON key, `client_email`) as **Editor**.
 4. Set `PIPELINE_METRICS_SHEET_ID` (from the spreadsheet's URL) and either `GOOGLE_SHEETS_SERVICE_ACCOUNT_FILE` or `GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON_B64`.
 
-### Critical alerts (Slack)
+### Critical alerts (email + Slack)
 
-`pipeline/alerts.py` sends critical operational failures to `SLACK_ALERTS_WEBHOOK_URL`. It is separate from the QStash business alerts (`ALERTS_WEBHOOK_URL`).
+`pipeline/alerts.py` delivers every critical operational failure (and every recovery) to **both** channels, in this order: an email through AWS SES (`ALERT_EMAIL_TO`), then Slack (`SLACK_ALERTS_WEBHOOK_URL`). Neither is a fallback for the other: if the email fails, Slack is still sent, and a Slack failure does not affect the email. Both are rendered from the same alert event. It is separate from the QStash business alerts (`ALERTS_WEBHOOK_URL`).
 
 | Alert | When |
 |---|---|
@@ -161,7 +165,13 @@ One-time setup:
 | `DISCOVERY_FAILED` | At startup, the brand list or a brand's config could not be loaded, so brands are not being processed until a restart. `/health` returns 503 when no brand could be discovered |
 | `SUMMARY_DATES_DROPPED` | Summary dates failed `PENDING_SUMMARY_MAX_ATTEMPTS` times and are no longer retried (rebuild them by hand) |
 
-Each failure (type + brand + component) is sent **once**; repeats are only counted. When the same brand later completes a run without it, one `✅ RECOVERED` message is sent. Delivery is best effort: a background thread posts to Slack with a 5 s timeout, and a Slack outage, a full queue or a bad URL is logged and never affects the pipeline. Alert state is in memory, so a restart forgets it. Failures of the UTM / referrer / traffic split / bundle steps are not alerted (they stay in the run metrics sheet). Log lines: `ALERT_EMITTED`, `ALERT_DEDUPED`, `ALERT_RECOVERED`, `ALERT_QUEUE_FULL`, `ALERT_SLACK_FAILED`, `RUN_OUTCOME`. Container/process death, OOM and host failure cannot be alerted from inside the app and need external monitoring.
+Each failure (type + brand + component) is sent **once**; repeats are only counted. When the same brand later completes a run without it, one `✅ RECOVERED` message is sent. Delivery is best effort: one background thread takes each alert from a bounded queue (100) and sends the email, then the Slack message. The SES client uses 5 s connect / 5 s read timeouts and 2 attempts, and Slack a 5 s timeout. Those bound each network call, not the total time, so a slow SES endpoint delays the Slack message for that alert (and the alerts queued behind it), never the pipeline: `report()` only queues, and a full queue drops the alert with `ALERT_QUEUE_FULL`. An SES or Slack outage, missing credentials or a bad URL is logged and never affects the pipeline. Alert state is in memory, so a restart forgets it. Failures of the UTM / referrer / traffic split / bundle steps are not alerted (they stay in the run metrics sheet). Log lines: `ALERT_EMITTED`, `ALERT_DEDUPED`, `ALERT_RECOVERED`, `ALERT_QUEUE_FULL`, `ALERT_EMAIL_SENT`, `ALERT_EMAIL_FAILED` (with the SES error code, e.g. `MessageRejected`), `ALERT_SLACK_FAILED`, `RUN_OUTCOME`. Container/process death, OOM and host failure cannot be alerted from inside the app and need external monitoring.
+
+**SES setup for alert emails:**
+1. Verify `ALERT_EMAIL_FROM` (address or domain) in SES, in the region set by `AWS_REGION`.
+2. While the account is in the SES sandbox, also verify each `ALERT_EMAIL_TO` address, or request production access.
+3. Give the EC2 instance role `ses:SendEmail` permission.
+4. The container must reach the instance role through instance metadata. With IMDSv2, set the instance's metadata hop limit to 2; otherwise boto3 finds no credentials inside Docker (logged as `ALERT_EMAIL_FAILED error=NoCredentialsError`).
 
 ## Running it locally
 
