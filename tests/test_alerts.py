@@ -446,6 +446,9 @@ class EmailDeliveryTests(AlertTestCase):
         env = mock.patch.dict(os.environ, EMAIL_ENV)
         env.start()
         self.addCleanup(env.stop)
+        wait = mock.patch.object(alerts, "LOG_AFTER_WAIT_S", 0)  # no pause for lines after the error (tested below)
+        wait.start()
+        self.addCleanup(wait.stop)
         self.ses = MagicMock()
         self.ses.send_email.return_value = {"MessageId": "m-1"}
         ses = mock.patch.object(alerts, "_ses_client", return_value=self.ses)
@@ -478,7 +481,7 @@ class EmailDeliveryTests(AlertTestCase):
         kwargs = self.ses.send_email.call_args.kwargs
         self.assertEqual(kwargs["Source"], "alerts@example.invalid")
         self.assertEqual(kwargs["Destination"], {"ToAddresses": ["ops@example.invalid", "oncall@example.invalid"]})
-        self.assertEqual(kwargs["Message"]["Subject"]["Data"], "🚨 [PRODUCTION] DB_FAILURE — AJMAL")
+        self.assertEqual(kwargs["Message"]["Subject"]["Data"], "🚨 [ORDERS-PIPELINE] DB_FAILURE — AJMAL")
         body = kwargs["Message"]["Body"]["Text"]["Data"]
         for part in ("Alert type: DB_FAILURE", "Environment: production", "Brand: AJMAL", "Component: summaries",
                      "Run: job-1", "Detected:", "Lost connection to MySQL server during query", "Status:"):
@@ -552,7 +555,7 @@ class EmailDeliveryTests(AlertTestCase):
         (item,) = self.deliver_queued()
         self.assertTrue(item.recovered)
         kwargs = self.ses.send_email.call_args.kwargs
-        self.assertEqual(kwargs["Message"]["Subject"]["Data"], "✅ [PRODUCTION] DB_FAILURE RECOVERED — AJMAL")
+        self.assertEqual(kwargs["Message"]["Subject"]["Data"], "✅ [ORDERS-PIPELINE] DB_FAILURE RECOVERED — AJMAL")
         body = kwargs["Message"]["Body"]["Text"]["Data"]
         for part in ("DB_FAILURE (RECOVERED)", "Failing since:", "1 occurrence(s)", "Recovered:"):
             self.assertIn(part, body)
@@ -571,7 +574,7 @@ class EmailDeliveryTests(AlertTestCase):
             alerts.report(alerts.DISCOVERY_FAILED, component="brand_list", error_message="brands API returned HTTP 502")
             (item,) = self.queued_items()
             subject, body = alerts.format_email(item)
-        self.assertEqual(subject, "🚨 DISCOVERY_FAILED — ALL BRANDS")
+        self.assertEqual(subject, "🚨 [ORDERS-PIPELINE] DISCOVERY_FAILED — ALL BRANDS")
         self.assertNotIn("Environment:", body)  # not in the payload: not invented
         self.assertIn("brands API returned HTTP 502", body)
 
@@ -600,6 +603,116 @@ class EmailDeliveryTests(AlertTestCase):
         self.ses.send_email.assert_called_once()
         self.post.assert_called_once()  # Slack still delivered after the slow email failed
         self.assertEqual(self.channel_order(), ["email", "slack"])
+
+
+class EmailLogContextTests(EmailDeliveryTests):
+    """Alert emails carry the failing thread's recent log: 50 lines up to the error and the 2 lines after it."""
+
+    def setUp(self):
+        super().setUp()
+        # Production logs at INFO (pipeline/state.py); under pytest the logger may sit at WARNING.
+        previous = alerts.logger.level
+        alerts.logger.setLevel("INFO")
+        self.addCleanup(alerts.logger.setLevel, previous)
+
+    def email_body(self):
+        return self.ses.send_email.call_args.kwargs["Message"]["Body"]["Text"]["Data"]
+
+    def test_the_last_50_lines_up_to_the_error_and_2_after_it_are_included(self):
+        for i in range(60):
+            alerts.logger.info(f"step {i}")
+        alerts.logger.error("Lost connection to MySQL server during query")
+        self.report_db_failure()
+        for i in (1, 2, 3):
+            alerts.logger.info(f"after {i}")
+        self.deliver_queued()
+        body = self.email_body()
+        self.assertIn("Recent log (52 line(s) up to the error, and the lines right after it):", body)
+        log = body.split("lines right after it):", 1)[1]
+        self.assertNotIn("step 10\n", log + "\n")
+        for part in ("step 11", "step 59", "[ERROR] Lost connection to MySQL server during query", "after 1",
+                     "after 2"):
+            self.assertIn(part, log)
+        self.assertNotIn("after 3", log)
+        self.assertNotIn("ALERT_EMITTED", log)  # the alert layer's own lines are not context
+        self.assertLess(log.index("step 59"), log.index("Lost connection"))
+        self.assertLess(log.index("Lost connection"), log.index("after 1"))
+
+    def test_other_threads_lines_are_left_out(self):
+        other = threading.Thread(target=lambda: alerts.logger.info("line from another brand"), name="brand-99")
+        other.start()
+        other.join()
+        alerts.logger.error("our own error")
+        self.report_db_failure()
+        self.deliver_queued()
+        self.assertIn("our own error", self.email_body())
+        self.assertNotIn("line from another brand", self.email_body())
+
+    def test_an_orchestrator_report_includes_the_brand_threads_lines(self):
+        brand = threading.Thread(target=lambda: alerts.logger.info("brand 7: fetching window 3/4"), name="brand-7")
+        brand.start()
+        brand.join()
+        alerts.report(alerts.BRAND_FAILED, brand="AJMAL", component="brand_run", error_message="KeyError: 'x'",
+                      log_thread="brand-7")
+        self.deliver_queued()
+        self.assertIn("brand 7: fetching window 3/4", self.email_body())
+
+    def test_a_crashed_brand_email_shows_its_own_log_and_the_crash(self):
+        def crash(idx, job):
+            alerts.logger.info("brand thread: loading NEW orders window 2/3")
+            raise KeyError("shop_name")
+
+        with mock.patch.dict(os.environ, {"BRAND_NAME_1": "AJMAL"}), \
+                mock.patch.object(orchestration, "process_single_brand", side_effect=crash), \
+                mock.patch.object(orchestration, "log_db_connection_metrics"):
+            orchestration._run_brands([1], "job-x", 1, None)
+        self.deliver_queued()
+        body = self.email_body()
+        self.assertIn("brand thread: loading NEW orders window 2/3", body)  # from the brand's thread
+        self.assertIn("Failed processing brand AJMAL", body)  # the orchestrator's error line, with the traceback
+
+    def test_the_worker_waits_briefly_for_the_lines_after_the_error(self):
+        def failing_brand():
+            alerts.logger.error("brand error")
+            self.report_db_failure()
+            time.sleep(0.3)
+            alerts.logger.info("logged after the alert 1")
+            alerts.logger.info("logged after the alert 2")
+
+        brand = threading.Thread(target=failing_brand, name="brand-5")
+        with mock.patch.object(alerts, "LOG_AFTER_WAIT_S", 3):
+            brand.start()
+            time.sleep(0.05)  # reported, but the lines after it are not logged yet
+            started = time.monotonic()
+            self.deliver_queued()
+            waited = time.monotonic() - started
+        brand.join()
+        self.assertIn("logged after the alert 2", self.email_body())
+        self.assertLess(waited, 2.5)  # stopped waiting once the 2 lines were there
+
+    def test_slack_and_recovery_emails_carry_no_log(self):
+        alerts.logger.error("some error")
+        alerts.begin_brand("AJMAL")
+        self.report_db_failure()
+        alerts.finish_brand("AJMAL", completed=False)
+        (alert,) = self.queued_items()
+        self.assertNotIn("some error", alert.slack_text)
+        alerts.begin_brand("AJMAL")
+        alerts.finish_brand("AJMAL", completed=True)
+        self.deliver_queued()
+        self.assertNotIn("Recent log", self.email_body())
+
+    def test_a_huge_log_is_capped_keeping_the_newest_lines(self):
+        for i in range(40):
+            alerts.logger.info(f"line {i} " + "x" * 200)
+        alerts.logger.error("final error")
+        with mock.patch.object(alerts, "LOG_CONTEXT_MAX_CHARS", 1000):
+            self.report_db_failure()
+            self.deliver_queued()
+        log = self.email_body().split("lines right after it):", 1)[1]
+        self.assertLess(len(log), 1100)
+        self.assertIn("final error", log)
+        self.assertNotIn("line 0 ", log)
 
 
 class SesClientTests(AlertTestCase):

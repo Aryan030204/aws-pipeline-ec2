@@ -1225,6 +1225,7 @@ def _run_brands(
                     component={alerts.DB_FAILURE: "db", alerts.SHOPIFY_API_FAILURE: "orders"}.get(kind, "brand_run"),
                     run_id=job_id,
                     error_message=f"{type(e).__name__}: {e}",
+                    log_thread=f"brand-{idx}",
                 )
                 alerts.finish_brand(name, completed=False)
             else:
@@ -1246,6 +1247,7 @@ def _run_brands(
                 metrics.append(cut)
                 alerts.report(
                     alerts.BRAND_TIMEOUT, brand=name, component="brand_run", run_id=job_id, error_message=message,
+                    log_thread=f"brand-{idx}",
                 )
                 alerts.finish_brand(name, completed=False)
     return metrics

@@ -101,7 +101,7 @@ Other important flags:
 | `GOOGLE_SHEETS_SERVICE_ACCOUNT_JSON_B64` | The same service-account JSON key, base64-encoded, as an env var instead of a mounted file |
 | `SLACK_ALERTS_WEBHOOK_URL` | Slack Incoming Webhook for critical pipeline alerts (see "Critical alerts" below). Unset = alerts are only logged. A secret: keep it in `.env` only |
 | `SLACK_ALERTS_SWITCH` | `true` (default) = send critical alerts to Slack; `false` = never call Slack (alerts are still logged) |
-| `ALERT_ENV_LABEL` | Optional label shown in each alert (Slack and email), e.g. `production` / `staging`; the email subject shows it upper-cased, `[PRODUCTION]` |
+| `ALERT_ENV_LABEL` | Optional label shown in each alert (Slack and email), e.g. `production` / `staging` (in the email it is the `Environment:` line; every email subject is tagged `[ORDERS-PIPELINE]`) |
 | `EMAIL_ALERTS_SWITCH` | `true` (default) = also email every critical alert through AWS SES; `false` = never call SES |
 | `ALERT_EMAIL_TO` | Alert email recipient(s), comma-separated. Unset = no alert emails |
 | `ALERT_EMAIL_FROM` | Sender address for alert emails; must be a verified identity in SES. Unset = no alert emails |
@@ -164,6 +164,8 @@ One-time setup:
 | `RUN_ABORTED` | A whole run failed before its brands ran, e.g. a preflight schema migration error |
 | `DISCOVERY_FAILED` | At startup, the brand list or a brand's config could not be loaded, so brands are not being processed until a restart. `/health` returns 503 when no brand could be discovered |
 | `SUMMARY_DATES_DROPPED` | Summary dates failed `PENDING_SUMMARY_MAX_ATTEMPTS` times and are no longer retried (rebuild them by hand) |
+
+Each failure email (not Slack, not recoveries) ends with a **Recent log** block: the last 50 log lines from the failing brand's thread up to the error, plus the 2 lines right after it. The worker waits up to 3 s for those trailing lines, and the block is capped at 20,000 characters (the oldest lines are dropped first). `ALERT_*` lines are left out.
 
 Each failure (type + brand + component) is sent **once**; repeats are only counted. When the same brand later completes a run without it, one `✅ RECOVERED` message is sent. Delivery is best effort: one background thread takes each alert from a bounded queue (100) and sends the email, then the Slack message. The SES client uses 5 s connect / 5 s read timeouts and 2 attempts, and Slack a 5 s timeout. Those bound each network call, not the total time, so a slow SES endpoint delays the Slack message for that alert (and the alerts queued behind it), never the pipeline: `report()` only queues, and a full queue drops the alert with `ALERT_QUEUE_FULL`. An SES or Slack outage, missing credentials or a bad URL is logged and never affects the pipeline. Alert state is in memory, so a restart forgets it. Failures of the UTM / referrer / traffic split / bundle steps are not alerted (they stay in the run metrics sheet). Log lines: `ALERT_EMITTED`, `ALERT_DEDUPED`, `ALERT_RECOVERED`, `ALERT_QUEUE_FULL`, `ALERT_EMAIL_SENT`, `ALERT_EMAIL_FAILED` (with the SES error code, e.g. `MessageRejected`), `ALERT_SLACK_FAILED`, `RUN_OUTCOME`. Container/process death, OOM and host failure cannot be alerted from inside the app and need external monitoring.
 

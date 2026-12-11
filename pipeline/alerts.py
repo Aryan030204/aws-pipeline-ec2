@@ -19,9 +19,12 @@ Guarantees:
 Separate from the business alerts that go through QStash (ALERTS_WEBHOOK_URL): this module never touches them.
 """
 
+import logging
 import os
 import queue
 import threading
+import time
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, Optional, Set
@@ -57,6 +60,14 @@ _STATUS_LINE = {
 MAX_ERROR_CHARS = 500
 QUEUE_MAXSIZE = 100
 SLACK_TIMEOUT_S = 5
+EMAIL_SUBJECT_TAG = "ORDERS-PIPELINE"  # every alert email subject starts with [ORDERS-PIPELINE]
+# Log context in alert emails: the last LOG_CONTEXT_LINES log records of the failing thread up to the alert, plus the
+# LOG_LINES_AFTER records it logs right after (the worker waits up to LOG_AFTER_WAIT_S for them before emailing).
+LOG_CONTEXT_LINES = 50
+LOG_LINES_AFTER = 2
+LOG_AFTER_WAIT_S = 3.0
+LOG_TAIL_MAXLEN = 3000  # records kept in memory, all threads together
+LOG_CONTEXT_MAX_CHARS = 20000  # keeps a long traceback from bloating the email (the newest part is kept)
 # SES client socket timeouts and total attempts. They bound each connect/read, not the wall-clock time of one send
 # (DNS, the first credential lookup and retry backoff come on top): the worker is best effort, the pipeline never waits.
 EMAIL_CONNECT_TIMEOUT_S = 5
@@ -139,6 +150,53 @@ class Notification:
     slack_text: str
     recovered: bool = False
     state: Optional[Dict[str, Any]] = None  # recovery only: {"since", "count"}
+    # Where the log context for this alert is: the log position when it was reported, and the threads whose lines
+    # belong to it (the reporting thread, plus the brand's own thread when the orchestrator reports for it).
+    log_seq: Optional[int] = None
+    log_threads: tuple = ()
+    created: float = 0.0
+
+
+class _LogTail(logging.Handler):
+    """Keeps the most recent log records in memory (with their thread), for the log context of alert emails."""
+
+    def __init__(self, maxlen: int = LOG_TAIL_MAXLEN):
+        super().__init__(level=logging.INFO)
+        self.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%Y-%m-%d %H:%M:%S"))
+        self._records: deque = deque(maxlen=maxlen)  # (seq, thread name, formatted line)
+        self._seq = 0
+        self._lock = threading.Lock()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            if str(record.msg).startswith("ALERT_"):  # the alert layer's own lines are not context
+                return
+            line = self.format(record)
+            with self._lock:
+                self._seq += 1
+                self._records.append((self._seq, record.threadName, line))
+        except Exception:
+            pass  # never break logging
+
+    def position(self) -> int:
+        with self._lock:
+            return self._seq
+
+    def lines(self, threads, upto: int, before: int = LOG_CONTEXT_LINES, after: int = LOG_LINES_AFTER) -> list:
+        """The last `before` lines of `threads` up to position `upto`, then the next `after` lines of those threads."""
+        with self._lock:
+            records = [r for r in self._records if r[1] in threads]
+        older = [line for seq, _t, line in records if seq <= upto][-before:] if before > 0 else []
+        newer = [line for seq, _t, line in records if seq > upto][:after]
+        return older + newer
+
+    def count_after(self, threads, upto: int) -> int:
+        with self._lock:
+            return sum(1 for seq, thread, _l in self._records if seq > upto and thread in threads)
+
+
+_log_tail = _LogTail()
+logging.getLogger().addHandler(_log_tail)
 
 
 def classify_exception(exc: BaseException) -> str:
@@ -191,10 +249,14 @@ def report(
     brand: Optional[str] = None,
     run_id: Optional[str] = None,
     severity: str = "critical",
+    log_thread: Optional[str] = None,
 ) -> None:
-    """Records a critical failure and, the first time it is seen while unresolved, queues a Slack alert. Never raises,
-    never blocks."""
+    """Records a critical failure and, the first time it is seen while unresolved, queues an alert (email + Slack).
+    Never raises, never blocks. `log_thread`: another thread whose log lines belong to this alert (the brand's thread,
+    when the orchestrator reports a brand's crash or timeout); the reporting thread's lines are always included."""
     try:
+        log_seq = _log_tail.position()
+        log_threads = tuple({threading.current_thread().name, *([log_thread] if log_thread else [])})
         event = AlertEvent(
             pipeline=_pipeline_id(),
             run_id=run_id if run_id is not None else getattr(_db_context, "job_id", None),
@@ -221,7 +283,15 @@ def report(
             f"ALERT_EMITTED type={exception_type} brand={brand or '-'} component={component} "
             f"run_id={event.run_id or '-'} error={event.error_message}"
         )
-        _enqueue(Notification(event=event, slack_text=format_alert(event)))
+        _enqueue(
+            Notification(
+                event=event,
+                slack_text=format_alert(event),
+                log_seq=log_seq,
+                log_threads=log_threads,
+                created=time.monotonic(),
+            )
+        )
     except Exception as e:  # the alert layer must never affect the pipeline
         logger.error(f"ALERT_INTERNAL_ERROR while reporting {exception_type}: {type(e).__name__}: {e}")
 
@@ -329,7 +399,7 @@ def format_email(item: Notification) -> tuple:
     """(subject, plain-text body) for one notification, built only from its event (and recovery state)."""
     event = item.event
     label = _env_label()
-    tag = f"[{label.upper()}] " if label else ""
+    tag = f"[{EMAIL_SUBJECT_TAG}] "
     brand = event.brand or "ALL BRANDS"
     if item.recovered:
         subject = f"✅ {tag}{event.exception_type} RECOVERED — {brand}"
@@ -352,7 +422,24 @@ def format_email(item: Notification) -> tuple:
         status = _STATUS_LINE.get(event.exception_type)
         if status:
             lines += ["", f"Status: {status}"]
+        context = log_context(item)
+        if context:
+            lines += ["", f"Recent log ({len(context)} line(s) up to the error, and the lines right after it):", ""]
+            lines += context
     return subject, "\n".join(lines)
+
+
+def log_context(item: Notification) -> list:
+    """The log lines for this alert (see Notification.log_seq), the oldest dropped if they exceed the size limit."""
+    if item.log_seq is None or not item.log_threads:
+        return []
+    lines = _log_tail.lines(set(item.log_threads), item.log_seq)
+    while lines and sum(len(line) + 1 for line in lines) > LOG_CONTEXT_MAX_CHARS:
+        if len(lines) == 1:
+            lines = ["..." + lines[0][-LOG_CONTEXT_MAX_CHARS:]]
+            break
+        lines = lines[1:]
+    return lines
 
 
 # ---- Dispatcher ----
@@ -398,6 +485,7 @@ def _deliver(item: Notification) -> None:
     """Email first, then Slack. Each channel is attempted on its own; one failing never skips the other."""
     if _email_enabled():
         try:
+            _wait_for_lines_after(item)
             send_email(item)
         except Exception as e:  # send_email already never raises; belt and braces
             logger.error(f"ALERT_EMAIL_FAILED error={type(e).__name__}")
@@ -406,6 +494,18 @@ def _deliver(item: Notification) -> None:
             send_to_slack(item.slack_text)
         except Exception as e:
             logger.error(f"ALERT_SLACK_FAILED error={type(e).__name__}")
+
+
+def _wait_for_lines_after(item: Notification) -> None:
+    """Gives the failing thread a moment to log the lines that follow the error (up to LOG_AFTER_WAIT_S after the
+    alert was reported). Runs on the alert worker only, never on the pipeline."""
+    if item.recovered or item.log_seq is None or not item.log_threads:
+        return
+    threads = set(item.log_threads)
+    while time.monotonic() - item.created < LOG_AFTER_WAIT_S:
+        if _log_tail.count_after(threads, item.log_seq) >= LOG_LINES_AFTER:
+            return
+        time.sleep(0.1)
 
 
 def _ses_client():
