@@ -40,6 +40,8 @@ is left untouched.
 import hashlib
 import json
 import os
+import queue
+import threading
 import time
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -324,9 +326,10 @@ class _ColumnCatalog:
 def _ensure_raw_events_table(cursor, connection) -> None:
     # Indexes are deliberately minimal - every secondary index is another write per ingested event:
     # (event_type, created_at_utc) serves the rollups' "this type in this window" reads and covers the
-    # event_type-only lookups; created_at_utc serves the all-types window scan. Nothing in the pipeline
-    # queries by session_id / cart_token alone. Tables created earlier keep their old indexes until
-    # migrations/008_raw_mongo_events_indexes.sql is applied.
+    # event_type-only lookups; created_at_utc serves the all-types window scan; created_at_ist is what
+    # workers/data_purge_worker.py purges by (it skips a table whose purge column leads no index). Nothing in
+    # the pipeline queries by session_id / cart_token alone. Tables created earlier are brought to this
+    # layout automatically by _ensure_raw_events_indexes (migrations/008 + 009).
     fixed = ",\n            ".join(f"{_quote(n)} {t}" for n, t in _FIXED_COLUMNS.items())
     cursor.execute(
         f"""
@@ -335,11 +338,195 @@ def _ensure_raw_events_table(cursor, connection) -> None:
             `ingested_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
             PRIMARY KEY (`event_id`),
             KEY `idx_type_created` (`event_type`, `created_at_utc`),
-            KEY `idx_created_at_utc` (`created_at_utc`)
+            KEY `idx_created_at_utc` (`created_at_utc`),
+            KEY `idx_created_at_ist` (`created_at_ist`)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 ROW_FORMAT=DYNAMIC
         """
     )
     connection.commit()
+
+
+# ---------------------------------------------------------------------------
+# Automatic index upgrade of existing raw_mongo_events tables
+# (what migrations/008_raw_mongo_events_indexes.sql and 009_..._created_at_ist_index.sql do by hand).
+#
+# The live worker checks the table's indexes once per brand per process (one cheap SHOW INDEX). When
+# something is missing, ONE online ALTER (ALGORITHM=INPLACE, LOCK=NONE: reads and inserts continue) is
+# queued to a single background thread, so brands are upgraded one at a time and ingestion / rollups never
+# wait for it. The ALTER runs on its own connection without the pool's read timeout: a large table takes
+# far longer than DB_READ_TIMEOUT_S, and on a timeout the pool would KILL the statement. A MySQL named lock
+# keeps two processes from building the same table at once. A failed build is retried after
+# MONGO_EVENTS_INDEX_RETRY_S, never in a tight loop (each attempt re-reads the whole table).
+# idx_session_id / idx_cart_token (008's optional step) are never dropped automatically.
+# ---------------------------------------------------------------------------
+AUTO_INDEXES_ENABLED = os.environ.get("MONGO_EVENTS_AUTO_INDEXES", "true").strip().lower() in (
+    "1", "true", "yes", "on"
+)
+# How long the ALTER may wait for the table's metadata lock (taken briefly at its start and end) before
+# giving up, instead of MySQL's default of one year.
+INDEX_LOCK_WAIT_S = int(os.environ.get("MONGO_EVENTS_INDEX_LOCK_WAIT_S", "300"))
+INDEX_RETRY_S = float(os.environ.get("MONGO_EVENTS_INDEX_RETRY_S", str(6 * 3600)))
+
+_WANTED_INDEXES: Dict[str, str] = {
+    "idx_type_created": "(`event_type`, `created_at_utc`)",  # migrations/008
+    "idx_created_at_ist": "(`created_at_ist`)",  # migrations/009
+}
+_REDUNDANT_INDEXES = ("idx_event_type",)  # idx_type_created starts with event_type (migrations/008)
+
+_index_lock = threading.Lock()
+_indexes_done: set = set()  # brand indices whose table has the current layout (this process)
+_indexes_building: set = set()  # queued or running
+_indexes_failed_at: Dict[int, float] = {}  # brand index -> time.monotonic() of the last failed build
+_index_jobs: "queue.Queue" = queue.Queue()
+_index_worker: Optional[threading.Thread] = None
+
+
+def _existing_indexes(cursor) -> set:
+    cursor.execute(f"SHOW INDEX FROM {_quote(RAW_EVENTS_TABLE)}")
+    names = set()
+    for row in cursor.fetchall() or []:
+        name = row.get("Key_name") if isinstance(row, dict) else row[2]
+        if name:
+            names.add(name)
+    return names
+
+
+def _index_upgrade_sql(existing: set) -> Optional[str]:
+    """The one ALTER that brings a table with `existing` indexes to the current layout, or None."""
+    parts = [f"ADD INDEX {_quote(n)} {cols}" for n, cols in _WANTED_INDEXES.items() if n not in existing]
+    parts += [f"DROP INDEX {_quote(n)}" for n in _REDUNDANT_INDEXES if n in existing]
+    if not parts:
+        return None
+    return f"ALTER TABLE {_quote(RAW_EVENTS_TABLE)} " + ", ".join(parts) + ", ALGORITHM=INPLACE, LOCK=NONE"
+
+
+def _ensure_raw_events_indexes(cursor, brand_index: int, brand_name: str) -> None:
+    """Never raises and never blocks on the build itself."""
+    if not AUTO_INDEXES_ENABLED:
+        return
+    with _index_lock:
+        if brand_index in _indexes_done or brand_index in _indexes_building:
+            return
+        failed_at = _indexes_failed_at.get(brand_index)
+        if failed_at is not None and time.monotonic() - failed_at < INDEX_RETRY_S:
+            return
+    try:
+        sql = _index_upgrade_sql(_existing_indexes(cursor))
+    except Exception as e:
+        logger.warning(f"RAW_EVENTS_INDEX_CHECK_FAILED brand={brand_name}: {e} (re-checked next cycle)")
+        return
+    with _index_lock:
+        if sql is None:
+            _indexes_done.add(brand_index)
+            return
+        if brand_index in _indexes_building:
+            return
+        _indexes_building.add(brand_index)
+    logger.info(
+        f"RAW_EVENTS_INDEX_UPGRADE_QUEUED brand={brand_name}: {RAW_EVENTS_TABLE} needs an index upgrade; "
+        f"building it in the background (online, one brand at a time)"
+    )
+    _index_jobs.put((brand_index, brand_name))
+    _start_index_worker()
+
+
+def _start_index_worker() -> None:
+    global _index_worker
+    with _index_lock:
+        if _index_worker is not None and _index_worker.is_alive():
+            return
+        _index_worker = threading.Thread(target=_index_worker_loop, name="raw-events-indexes", daemon=True)
+        _index_worker.start()
+
+
+def _index_worker_loop() -> None:
+    while True:
+        brand_index, brand_name = _index_jobs.get()
+        try:
+            _build_indexes(brand_index, brand_name)
+        except Exception as e:  # _build_indexes handles its own errors; never let the thread die
+            logger.error(f"RAW_EVENTS_INDEX_UPGRADE_FAILED brand={brand_name}: {e}")
+        finally:
+            _index_jobs.task_done()
+
+
+def _open_index_connection(brand_index: int):
+    """A dedicated connection for the build: the brand's settings, but no pool and no read timeout."""
+    import mysql.connector
+
+    from pipeline.state import brand_db_configs
+
+    config = brand_db_configs.get(brand_index)
+    if not config:
+        raise RuntimeError(f"no database config for brand index {brand_index}")
+    config = dict(config)
+    for key in ("pool_name", "pool_size", "pool_reset_session"):
+        config.pop(key, None)
+    config["read_timeout"] = None
+    config["autocommit"] = True
+    return mysql.connector.connect(**config)
+
+
+def _build_indexes(brand_index: int, brand_name: str) -> bool:
+    started = time.monotonic()
+    ok = False
+    cnx = None
+    try:
+        cnx = _open_index_connection(brand_index)
+        cur = cnx.cursor()
+        # Named locks are server-wide, so key it on the database (every process maps it to the same name).
+        lock_name = f"raw_mongo_events_indexes:{getattr(cnx, 'database', None) or brand_index}"[:64]
+        cur.execute("SELECT GET_LOCK(%s, 0)", (lock_name,))
+        row = cur.fetchone()
+        if not row or row[0] != 1:
+            logger.info(
+                f"RAW_EVENTS_INDEX_UPGRADE_SKIPPED brand={brand_name}: another process is building it; "
+                f"re-checked next cycle"
+            )
+            return False
+        try:
+            cur.execute(f"SET SESSION lock_wait_timeout = {int(INDEX_LOCK_WAIT_S)}")
+            # Re-check on this connection: another process may have finished it meanwhile.
+            sql = _index_upgrade_sql(_existing_indexes(cur))
+            if sql is not None:
+                logger.info(f"RAW_EVENTS_INDEX_UPGRADE_STARTED brand={brand_name}: {sql}")
+                cur.execute(sql)
+                logger.info(
+                    f"RAW_EVENTS_INDEX_UPGRADE_DONE brand={brand_name} in {time.monotonic() - started:.1f}s"
+                )
+            ok = True
+        finally:
+            try:
+                cur.execute("SELECT RELEASE_LOCK(%s)", (lock_name,))
+                cur.fetchone()
+            except Exception:
+                pass
+    except Exception as e:
+        logger.error(
+            f"RAW_EVENTS_INDEX_UPGRADE_FAILED brand={brand_name} after {time.monotonic() - started:.1f}s: "
+            f"{type(e).__name__}: {e} (retried in {INDEX_RETRY_S / 3600:.1f}h)"
+        )
+        with _index_lock:
+            _indexes_failed_at[brand_index] = time.monotonic()
+    finally:
+        if cnx is not None:
+            try:
+                cnx.close()
+            except Exception:
+                pass
+        with _index_lock:
+            _indexes_building.discard(brand_index)
+            if ok:
+                _indexes_done.add(brand_index)
+                _indexes_failed_at.pop(brand_index, None)
+    return ok
+
+
+def _reset_index_state_for_tests() -> None:
+    with _index_lock:
+        _indexes_done.clear()
+        _indexes_building.clear()
+        _indexes_failed_at.clear()
 
 
 def _flush_batch(
@@ -604,6 +791,9 @@ def sync_mongo_events_raw_for_brand(
     def _do_sync(c, conn, collection) -> None:
         started_at = time.monotonic()
         _ensure_raw_events_table(c, conn)
+        if not explicit_window:
+            # Live worker only (not the backfill script): bring an older table's indexes up to date.
+            _ensure_raw_events_indexes(c, brand_index, brand_name)
         catalog = _ColumnCatalog(c, conn)
 
         if explicit_window:

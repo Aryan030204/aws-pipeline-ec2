@@ -478,7 +478,7 @@ class LegacyCopyTests(unittest.TestCase):
 def _sync(docs, cursor=None, explicit_window=True, delete_enabled=True, stored_watermark=None,
           find_side_effect=None, brand_name="SHYLENEW"):
     """Runs sync_mongo_events_raw_for_brand against fakes, with the legacy copy
-    stubbed out (it has its own tests above)."""
+    and the index upgrade stubbed out (they have their own tests)."""
     cursor = cursor or FakeCursor()
     collection = mock.Mock()
     collection.delete_many.return_value = mock.Mock(deleted_count=len(docs) if docs else 0)
@@ -493,6 +493,7 @@ def _sync(docs, cursor=None, explicit_window=True, delete_enabled=True, stored_w
     with mock.patch.object(raw.aws_background, "get_brand_timezone", return_value=IST), \
          mock.patch.object(raw, "_resolve_mongo_sessions_collection", return_value=(client, collection)), \
          mock.patch.object(raw, "_copy_legacy_history", return_value=0) as copy_history, \
+         mock.patch.object(raw, "_ensure_raw_events_indexes"), \
          mock.patch.object(raw, "MONGO_EVENTS_DELETE_INGESTED_DOCS", delete_enabled), \
          mock.patch.object(raw, "get_pipeline_metadata_timestamp", return_value=stored_watermark) as get_wm, \
          mock.patch.object(raw, "update_pipeline_metadata_timestamp") as update_wm:
@@ -703,6 +704,241 @@ class WatermarkIncrementalTests(unittest.TestCase):
         ]
         *_, affected, _, _, _ = _sync(docs, explicit_window=False)
         self.assertEqual(affected, {"2026-09-25"})
+
+
+OLD_LAYOUT = {"PRIMARY", "idx_created_at_utc", "idx_event_type", "idx_session_id", "idx_cart_token"}
+CURRENT_LAYOUT = {"PRIMARY", "idx_type_created", "idx_created_at_utc", "idx_created_at_ist"}
+
+
+class IndexCursor:
+    """Answers SHOW INDEX from a set of index names (tuple rows, Key_name at position 2)."""
+
+    def __init__(self, indexes, alter_error=None, get_lock=1):
+        self.indexes = set(indexes)
+        self.alter_error = alter_error
+        self.get_lock = get_lock
+        self.executed = []
+        self._result = []
+
+    def execute(self, sql, params=None):
+        self.executed.append(sql)
+        self._result = []
+        if sql.startswith("SHOW INDEX"):
+            self._result = [("raw_mongo_events", 0, name) for name in sorted(self.indexes)]
+        elif sql.startswith("SELECT GET_LOCK"):
+            self._result = [(self.get_lock,)]
+        elif sql.startswith("SELECT RELEASE_LOCK"):
+            self._result = [(1,)]
+        elif sql.startswith("ALTER TABLE"):
+            if self.alter_error:
+                raise self.alter_error
+            self.indexes |= set(re.findall(r"ADD INDEX `([^`]+)`", sql))
+            self.indexes -= set(re.findall(r"DROP INDEX `([^`]+)`", sql))
+
+    def fetchall(self):
+        return list(self._result)
+
+    def fetchone(self):
+        return self._result[0] if self._result else None
+
+    @property
+    def alters(self):
+        return [s for s in self.executed if s.startswith("ALTER TABLE")]
+
+
+class IndexUpgradeSqlTests(unittest.TestCase):
+    def test_old_layout_gets_one_online_alter_doing_008_and_009(self):
+        sql = raw._index_upgrade_sql(OLD_LAYOUT)
+        self.assertEqual(
+            sql,
+            "ALTER TABLE `raw_mongo_events` ADD INDEX `idx_type_created` (`event_type`, `created_at_utc`), "
+            "ADD INDEX `idx_created_at_ist` (`created_at_ist`), DROP INDEX `idx_event_type`, "
+            "ALGORITHM=INPLACE, LOCK=NONE",
+        )
+
+    def test_session_and_cart_token_indexes_are_never_dropped(self):
+        sql = raw._index_upgrade_sql(OLD_LAYOUT)
+        self.assertNotIn("idx_session_id", sql)
+        self.assertNotIn("idx_cart_token", sql)
+
+    def test_only_the_missing_part_is_done(self):
+        sql = raw._index_upgrade_sql({"PRIMARY", "idx_type_created", "idx_created_at_utc"})
+        self.assertEqual(
+            sql,
+            "ALTER TABLE `raw_mongo_events` ADD INDEX `idx_created_at_ist` (`created_at_ist`), "
+            "ALGORITHM=INPLACE, LOCK=NONE",
+        )
+
+    def test_current_layout_needs_nothing(self):
+        self.assertIsNone(raw._index_upgrade_sql(CURRENT_LAYOUT))
+        self.assertIsNone(raw._index_upgrade_sql(CURRENT_LAYOUT | {"idx_session_id", "idx_cart_token"}))
+
+    def test_new_tables_are_created_with_the_current_layout(self):
+        cursor = FakeCursor()
+        raw._ensure_raw_events_table(cursor, FakeConnection())
+        ddl = cursor.executed[0]
+        for name, cols in raw._WANTED_INDEXES.items():
+            self.assertIn(f"KEY `{name}` {cols}", ddl)
+
+    def test_dict_rows_are_read_too(self):
+        cursor = mock.Mock()
+        cursor.fetchall.return_value = [{"Key_name": "PRIMARY"}, {"Key_name": "idx_type_created"}]
+        self.assertEqual(raw._existing_indexes(cursor), {"PRIMARY", "idx_type_created"})
+
+
+class EnsureIndexesTests(unittest.TestCase):
+    def setUp(self):
+        raw._reset_index_state_for_tests()
+        self.addCleanup(raw._reset_index_state_for_tests)
+        self.jobs = []
+        patches = [
+            mock.patch.object(raw, "AUTO_INDEXES_ENABLED", True),
+            mock.patch.object(raw, "_start_index_worker"),
+            mock.patch.object(raw._index_jobs, "put", side_effect=self.jobs.append),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_up_to_date_table_is_checked_once_and_nothing_is_queued(self):
+        cursor = IndexCursor(CURRENT_LAYOUT)
+        raw._ensure_raw_events_indexes(cursor, 8, "SHYLENEW")
+        raw._ensure_raw_events_indexes(cursor, 8, "SHYLENEW")
+        self.assertEqual(len(cursor.executed), 1)  # one SHOW INDEX per process
+        self.assertEqual(self.jobs, [])
+        self.assertEqual(cursor.alters, [])
+
+    def test_old_table_is_queued_once_and_the_caller_never_runs_the_alter(self):
+        cursor = IndexCursor(OLD_LAYOUT)
+        with self.assertLogs(raw.logger, level="INFO") as logs:
+            raw._ensure_raw_events_indexes(cursor, 8, "SHYLENEW")
+        raw._ensure_raw_events_indexes(cursor, 8, "SHYLENEW")  # still building: not queued again
+        self.assertEqual(self.jobs, [(8, "SHYLENEW")])
+        self.assertEqual(cursor.alters, [])
+        self.assertIn("RAW_EVENTS_INDEX_UPGRADE_QUEUED", "\n".join(logs.output))
+        raw._start_index_worker.assert_called_once()
+
+    def test_switch_off_does_nothing(self):
+        cursor = IndexCursor(OLD_LAYOUT)
+        with mock.patch.object(raw, "AUTO_INDEXES_ENABLED", False):
+            raw._ensure_raw_events_indexes(cursor, 8, "SHYLENEW")
+        self.assertEqual(cursor.executed, [])
+        self.assertEqual(self.jobs, [])
+
+    def test_a_recent_failure_is_not_retried_until_the_retry_interval(self):
+        cursor = IndexCursor(OLD_LAYOUT)
+        raw._indexes_failed_at[8] = raw.time.monotonic()
+        raw._ensure_raw_events_indexes(cursor, 8, "SHYLENEW")
+        self.assertEqual(self.jobs, [])
+        raw._indexes_failed_at[8] = raw.time.monotonic() - raw.INDEX_RETRY_S - 1
+        raw._ensure_raw_events_indexes(cursor, 8, "SHYLENEW")
+        self.assertEqual(self.jobs, [(8, "SHYLENEW")])
+
+    def test_a_failing_check_never_raises(self):
+        cursor = mock.Mock()
+        cursor.execute.side_effect = RuntimeError("boom")
+        raw._ensure_raw_events_indexes(cursor, 8, "SHYLENEW")
+        self.assertEqual(self.jobs, [])
+
+    def test_live_sync_checks_indexes_but_the_backfill_window_does_not(self):
+        for explicit, expected in ((False, 1), (True, 0)):
+            with mock.patch.object(raw, "_ensure_raw_events_indexes") as ensure, \
+                 mock.patch.object(raw.aws_background, "get_brand_timezone", return_value=IST), \
+                 mock.patch.object(raw, "_resolve_mongo_sessions_collection",
+                                   return_value=(mock.Mock(), mock.Mock(find=mock.Mock(return_value=[])))), \
+                 mock.patch.object(raw, "_copy_legacy_history", return_value=0), \
+                 mock.patch.object(raw, "get_pipeline_metadata_timestamp", return_value=None), \
+                 mock.patch.object(raw, "update_pipeline_metadata_timestamp"):
+                kwargs = {"start_date": date(2026, 9, 24), "end_date": date(2026, 9, 25)} if explicit else {}
+                raw.sync_mongo_events_raw_for_brand(
+                    brand_index=8, brand_name="SHYLENEW", brand_key="SHYLENEW",
+                    cursor=FakeCursor(), connection=FakeConnection(), **kwargs,
+                )
+            self.assertEqual(ensure.call_count, expected, f"explicit_window={explicit}")
+
+
+class BuildIndexesTests(unittest.TestCase):
+    def setUp(self):
+        raw._reset_index_state_for_tests()
+        self.addCleanup(raw._reset_index_state_for_tests)
+
+    def _build(self, cursor):
+        cnx = mock.Mock(database="SHYLENEW")
+        cnx.cursor.return_value = cursor
+        raw._indexes_building.add(8)
+        with mock.patch.object(raw, "_open_index_connection", return_value=cnx):
+            ok = raw._build_indexes(8, "SHYLENEW")
+        return ok, cnx
+
+    def test_builds_under_a_named_lock_with_a_bounded_metadata_lock_wait(self):
+        cursor = IndexCursor(OLD_LAYOUT)
+        ok, cnx = self._build(cursor)
+        self.assertTrue(ok)
+        self.assertEqual(cursor.alters, [raw._index_upgrade_sql(OLD_LAYOUT)])
+        self.assertEqual(cursor.indexes, CURRENT_LAYOUT | {"idx_session_id", "idx_cart_token"})
+        self.assertTrue(cursor.executed[0].startswith("SELECT GET_LOCK"))
+        self.assertEqual(cursor.executed[1], f"SET SESSION lock_wait_timeout = {raw.INDEX_LOCK_WAIT_S}")
+        self.assertTrue(cursor.executed[-1].startswith("SELECT RELEASE_LOCK"))
+        cnx.close.assert_called_once()
+        self.assertIn(8, raw._indexes_done)
+        self.assertNotIn(8, raw._indexes_building)
+
+    def test_another_process_holding_the_lock_means_no_alter(self):
+        cursor = IndexCursor(OLD_LAYOUT, get_lock=0)
+        ok, cnx = self._build(cursor)
+        self.assertFalse(ok)
+        self.assertEqual(cursor.alters, [])
+        self.assertNotIn(8, raw._indexes_done)
+        self.assertNotIn(8, raw._indexes_building)  # re-checked next cycle
+        cnx.close.assert_called_once()
+
+    def test_already_built_by_someone_else_is_not_rebuilt(self):
+        cursor = IndexCursor(CURRENT_LAYOUT)
+        ok, _ = self._build(cursor)
+        self.assertTrue(ok)
+        self.assertEqual(cursor.alters, [])
+
+    def test_a_failed_alter_is_logged_releases_the_lock_and_waits_before_retrying(self):
+        cursor = IndexCursor(OLD_LAYOUT, alter_error=RuntimeError("1205 Lock wait timeout exceeded"))
+        with self.assertLogs(raw.logger, level="ERROR") as logs:
+            ok, cnx = self._build(cursor)
+        self.assertFalse(ok)
+        self.assertIn("RAW_EVENTS_INDEX_UPGRADE_FAILED", "\n".join(logs.output))
+        self.assertTrue(cursor.executed[-1].startswith("SELECT RELEASE_LOCK"))
+        cnx.close.assert_called_once()
+        self.assertIn(8, raw._indexes_failed_at)
+        self.assertNotIn(8, raw._indexes_building)
+
+    def test_connection_failure_never_raises(self):
+        raw._indexes_building.add(8)
+        with mock.patch.object(raw, "_open_index_connection", side_effect=RuntimeError("no route")), \
+             self.assertLogs(raw.logger, level="ERROR"):
+            self.assertFalse(raw._build_indexes(8, "SHYLENEW"))
+        self.assertIn(8, raw._indexes_failed_at)
+
+    def test_build_connection_has_no_pool_and_no_read_timeout(self):
+        import sys
+
+        fake_mysql = mock.Mock()
+        config = {"host": "h", "database": "SHYLENEW", "read_timeout": 300, "pool_name": "p", "pool_size": 4}
+        with mock.patch.dict(sys.modules, {"mysql": fake_mysql, "mysql.connector": fake_mysql.connector}), \
+             mock.patch.dict("pipeline.state.brand_db_configs", {8: config}):
+            raw._open_index_connection(8)
+        kwargs = fake_mysql.connector.connect.call_args.kwargs
+        self.assertIsNone(kwargs["read_timeout"])
+        self.assertTrue(kwargs["autocommit"])
+        self.assertNotIn("pool_name", kwargs)
+        self.assertNotIn("pool_size", kwargs)
+        self.assertEqual(config["read_timeout"], 300)  # the shared config is not modified
+
+    def test_worker_thread_builds_queued_brands_one_at_a_time(self):
+        calls = []
+        with mock.patch.object(raw, "_build_indexes", side_effect=lambda i, n: calls.append((i, n))):
+            raw._index_jobs.put((8, "SHYLENEW"))
+            raw._index_jobs.put((9, "AJMAL"))
+            raw._start_index_worker()
+            raw._index_jobs.join()
+        self.assertEqual(calls, [(8, "SHYLENEW"), (9, "AJMAL")])
 
 
 if __name__ == "__main__":

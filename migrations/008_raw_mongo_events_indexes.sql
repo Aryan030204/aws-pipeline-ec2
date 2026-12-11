@@ -1,5 +1,10 @@
 -- 008: leaner indexes on raw_mongo_events (run per brand database, off-peak, one brand at a time).
 --
+-- NOTE: the events-summary-worker now applies this automatically (pipeline/mongo_events_raw.py,
+-- _ensure_raw_events_indexes: one online ALTER per brand, in the background, one brand at a time).
+-- Run this file by hand only when MONGO_EVENTS_AUTO_INDEXES=false.
+--
+--
 -- Why: the CI / buy-now rollups read "this event type in this day window" every 15 minutes. The old
 -- idx_created_at_utc holds only (created_at_utc, event_id), so every row of the day needed a clustered
 -- lookup of a wide row and event_type was filtered afterwards. (event_type, created_at_utc) lets MySQL
