@@ -102,9 +102,10 @@ Other important flags:
 | `SLACK_ALERTS_WEBHOOK_URL` | Slack Incoming Webhook for critical pipeline alerts (see "Critical alerts" below). Unset = alerts are only logged. A secret: keep it in `.env` only |
 | `SLACK_ALERTS_SWITCH` | `true` (default) = send critical alerts to Slack; `false` = never call Slack (alerts are still logged) |
 | `ALERT_ENV_LABEL` | Optional label shown in each alert (Slack and email), e.g. `production` / `staging` (in the email it is the `Environment:` line; every email subject is tagged `[ORDERS-PIPELINE]`) |
-| `EMAIL_ALERTS_SWITCH` | `true` (default) = also email every critical alert through AWS SES; `false` = never call SES |
+| `EMAIL_ALERTS_SWITCH` | `true` (default) = also email every critical alert (Gmail SMTP or AWS SES); `false` = send no email |
 | `ALERT_EMAIL_TO` | Alert email recipient(s), comma-separated. Unset = no alert emails |
-| `ALERT_EMAIL_FROM` | Sender address for alert emails; must be a verified identity in SES. Unset = no alert emails |
+| `ALERT_EMAIL_FROM` | Sender address for alert emails: the Gmail login, or for SES a verified identity. Unset = no alert emails |
+| `GMAIL_APP_PASS` | Google app password of `ALERT_EMAIL_FROM`. Set = alert emails go through Gmail SMTP instead of SES. A secret: keep it in `.env` only |
 | `AWS_REGION` | Region of the SES endpoint used for alert emails (falls back to `AWS_DEFAULT_REGION`). AWS credentials are **not** configured here: boto3 uses the default credential chain (the EC2 instance role) |
 
 ### Backfill windows (`BACKFILL_MODE`)
@@ -153,7 +154,7 @@ One-time setup:
 
 ### Critical alerts (email + Slack)
 
-`pipeline/alerts.py` delivers every critical operational failure (and every recovery) to **both** channels, in this order: an email through AWS SES (`ALERT_EMAIL_TO`), then Slack (`SLACK_ALERTS_WEBHOOK_URL`). Neither is a fallback for the other: if the email fails, Slack is still sent, and a Slack failure does not affect the email. Both are rendered from the same alert event. It is separate from the QStash business alerts (`ALERTS_WEBHOOK_URL`).
+`pipeline/alerts.py` delivers every critical operational failure (and every recovery) to **both** channels, in this order: an email through Gmail SMTP or AWS SES (`ALERT_EMAIL_TO`), then Slack (`SLACK_ALERTS_WEBHOOK_URL`). Neither is a fallback for the other: if the email fails, Slack is still sent, and a Slack failure does not affect the email. Both are rendered from the same alert event. It is separate from the QStash business alerts (`ALERTS_WEBHOOK_URL`).
 
 | Alert | When |
 |---|---|
@@ -169,7 +170,9 @@ Each failure email (not Slack, not recoveries) ends with a **Recent log** block:
 
 Each failure (type + brand + component) is sent **once**; repeats are only counted. When the same brand later completes a run without it, one `✅ RECOVERED` message is sent. Delivery is best effort: one background thread takes each alert from a bounded queue (100) and sends the email, then the Slack message. The SES client uses 5 s connect / 5 s read timeouts and 2 attempts, and Slack a 5 s timeout. Those bound each network call, not the total time, so a slow SES endpoint delays the Slack message for that alert (and the alerts queued behind it), never the pipeline: `report()` only queues, and a full queue drops the alert with `ALERT_QUEUE_FULL`. An SES or Slack outage, missing credentials or a bad URL is logged and never affects the pipeline. Alert state is in memory, so a restart forgets it. Failures of the UTM / referrer / traffic split / bundle steps are not alerted (they stay in the run metrics sheet). Log lines: `ALERT_EMITTED`, `ALERT_DEDUPED`, `ALERT_RECOVERED`, `ALERT_QUEUE_FULL`, `ALERT_EMAIL_SENT`, `ALERT_EMAIL_FAILED` (with the SES error code, e.g. `MessageRejected`), `ALERT_SLACK_FAILED`, `RUN_OUTCOME`. Container/process death, OOM and host failure cannot be alerted from inside the app and need external monitoring.
 
-**SES setup for alert emails:**
+**Gmail SMTP for alert emails** (used when `GMAIL_APP_PASS` is set): create an app password for the `ALERT_EMAIL_FROM` account (it needs 2-Step Verification) and put it in `.env`. The host must reach `smtp.gmail.com:587`. A failed Gmail send is logged as `ALERT_EMAIL_FAILED ... via=gmail_smtp` and is not retried through SES.
+
+**SES setup for alert emails** (used when `GMAIL_APP_PASS` is unset):
 1. Verify `ALERT_EMAIL_FROM` (address or domain) in SES, in the region set by `AWS_REGION`.
 2. While the account is in the SES sandbox, also verify each `ALERT_EMAIL_TO` address, or request production access.
 3. Give the EC2 instance role `ses:SendEmail` permission.

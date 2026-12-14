@@ -21,6 +21,7 @@ SLACK_ENV = {
     "SLACK_ALERTS_WEBHOOK_URL": "https://hooks.example.invalid/T/B/X",
     "SLACK_ALERTS_SWITCH": "true",
     "EMAIL_ALERTS_SWITCH": "false",
+    "GMAIL_APP_PASS": "",  # a local .env must not switch tests to real SMTP
 }
 
 
@@ -770,6 +771,66 @@ class SesClientTests(AlertTestCase):
                 alerts._deliver(item)
         self.assertTrue(any("ALERT_EMAIL_FAILED error=NoCredentialsError" in line for line in logs.output))
         post.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# Gmail SMTP delivery (GMAIL_APP_PASS set). smtplib is always mocked.
+# ---------------------------------------------------------------------------
+class GmailSmtpTests(unittest.TestCase):
+    ENV = {
+        "EMAIL_ALERTS_SWITCH": "true",
+        "ALERT_EMAIL_TO": "ops@example.invalid, oncall@example.invalid",
+        "ALERT_EMAIL_FROM": "alerts@example.invalid",
+        "GMAIL_APP_PASS": "abcd efgh ijkl mnop",
+    }
+
+    def setUp(self):
+        alerts._reset_for_tests()
+        self.addCleanup(alerts._reset_for_tests)
+        env = mock.patch.dict(os.environ, self.ENV)
+        env.start()
+        self.addCleanup(env.stop)
+        smtp = mock.patch.object(alerts.smtplib, "SMTP")
+        self.smtp = smtp.start()
+        self.addCleanup(smtp.stop)
+        self.server = self.smtp.return_value.__enter__.return_value
+        self.server.send_message.return_value = {}
+        ses = mock.patch.object(alerts, "_ses_client")
+        self.ses = ses.start()
+        self.addCleanup(ses.stop)
+        event = alerts.AlertEvent("p", None, "AJMAL", alerts.DB_FAILURE, "critical", "c", "now", "boom", "k")
+        self.item = alerts.Notification(event=event, slack_text="x")
+
+    def test_app_password_sends_through_gmail_and_not_ses(self):
+        with self.assertLogs(level="INFO") as logs:
+            self.assertTrue(alerts.send_email(self.item))
+        self.smtp.assert_called_once_with("smtp.gmail.com", 587, timeout=alerts.SMTP_TIMEOUT_S)
+        self.server.starttls.assert_called_once()
+        self.server.login.assert_called_once_with("alerts@example.invalid", "abcdefghijklmnop")
+        msg = self.server.send_message.call_args.args[0]
+        self.assertEqual(msg["From"], "alerts@example.invalid")
+        self.assertEqual(msg["To"], "ops@example.invalid, oncall@example.invalid")
+        self.assertIn("DB_FAILURE", msg["Subject"])
+        self.assertIn("boom", msg.get_content())
+        self.ses.assert_not_called()
+        self.assertTrue(any("ALERT_EMAIL_SENT" in line and "via=gmail_smtp" in line for line in logs.output))
+
+    def test_gmail_failure_is_logged_without_secrets_and_does_not_fall_back(self):
+        self.server.login.side_effect = alerts.smtplib.SMTPAuthenticationError(535, b"alerts@example.invalid rejected")
+        with self.assertLogs(level="ERROR") as logs:
+            self.assertFalse(alerts.send_email(self.item))
+        output = "\n".join(logs.output)
+        self.assertIn("ALERT_EMAIL_FAILED error=SMTPAuthenticationError via=gmail_smtp code=535", output)
+        self.assertNotIn("abcdefghijklmnop", output)
+        self.assertNotIn("example.invalid", output)
+        self.ses.assert_not_called()
+
+    def test_without_app_password_ses_is_used(self):
+        self.ses.return_value.send_email.return_value = {"MessageId": "m-1"}
+        with mock.patch.dict(os.environ, {"GMAIL_APP_PASS": ""}):
+            self.assertTrue(alerts.send_email(self.item))
+        self.ses.return_value.send_email.assert_called_once()
+        self.smtp.assert_not_called()
 
 
 if __name__ == "__main__":

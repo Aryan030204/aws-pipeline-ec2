@@ -1,5 +1,5 @@
 """
-Critical operational alerts for the orders pipeline, delivered by email (AWS SES) and to a Slack Incoming Webhook.
+Critical operational alerts for the orders pipeline, delivered by email (Gmail SMTP or AWS SES) and to a Slack Incoming Webhook.
 
 This is the ONLY module that knows about email or Slack. The rest of the pipeline calls:
 
@@ -10,7 +10,7 @@ This is the ONLY module that knows about email or Slack. The rest of the pipelin
 Guarantees:
   * best effort only: no function here ever raises into the caller, and report() never waits on the network
     (delivery happens on one daemon thread fed by a bounded queue; a full queue drops the alert, logged);
-  * two independent channels per alert, in order: email (SES) first, then Slack. Neither is a fallback for the
+  * two independent channels per alert, in order: email first, then Slack. Neither is a fallback for the
     other: a failure of one is logged and the other is still attempted; delivery results never change alert state;
   * deduplicated: a failure is sent once while it stays unresolved (dedup key = type + brand + component), repeats
     only increase a counter; when it is resolved a single RECOVERED message is sent;
@@ -22,11 +22,15 @@ Separate from the business alerts that go through QStash (ALERTS_WEBHOOK_URL): t
 import logging
 import os
 import queue
+import smtplib
+import ssl
 import threading
 import time
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
+from email.message import EmailMessage
+from email.utils import make_msgid
 from typing import Any, Dict, Optional, Set
 
 import requests
@@ -73,6 +77,10 @@ LOG_CONTEXT_MAX_CHARS = 20000  # keeps a long traceback from bloating the email 
 EMAIL_CONNECT_TIMEOUT_S = 5
 EMAIL_READ_TIMEOUT_S = 5
 EMAIL_MAX_ATTEMPTS = 2
+# Gmail SMTP, used instead of SES when GMAIL_APP_PASS is set
+GMAIL_SMTP_HOST = "smtp.gmail.com"
+GMAIL_SMTP_PORT = 587
+SMTP_TIMEOUT_S = 10
 
 
 # ---- Configuration (read when used, so it can be changed/patched without a reload) ----
@@ -94,6 +102,11 @@ def _email_to() -> list:
 
 def _email_from() -> str:
     return os.environ.get("ALERT_EMAIL_FROM", "").strip()
+
+
+def _gmail_app_password() -> str:
+    # Google shows app passwords in groups of four; the spaces are not part of the password.
+    return "".join(os.environ.get("GMAIL_APP_PASS", "").split())
 
 
 def _slack_enabled() -> bool:
@@ -529,30 +542,56 @@ def _ses_client():
         return _ses
 
 
+def _send_via_ses(subject: str, body: str) -> str:
+    resp = _ses_client().send_email(
+        Source=_email_from(),
+        Destination={"ToAddresses": _email_to()},
+        Message={
+            "Subject": {"Data": subject, "Charset": "UTF-8"},
+            "Body": {"Text": {"Data": body, "Charset": "UTF-8"}},
+        },
+    )
+    return (resp or {}).get("MessageId", "-")
+
+
+def _send_via_gmail(subject: str, body: str, password: str) -> str:
+    """One message over Gmail SMTP with STARTTLS, logged in as ALERT_EMAIL_FROM with its app password."""
+    sender = _email_from()
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = sender
+    msg["To"] = ", ".join(_email_to())
+    msg["Message-ID"] = make_msgid(domain=sender.rpartition("@")[2] or None)
+    msg.set_content(body)
+    with smtplib.SMTP(GMAIL_SMTP_HOST, GMAIL_SMTP_PORT, timeout=SMTP_TIMEOUT_S) as server:
+        server.starttls(context=ssl.create_default_context())
+        server.login(sender, password)
+        refused = server.send_message(msg)
+    if refused:  # some recipients were accepted and some not; the addresses are not logged
+        logger.error(f"ALERT_EMAIL_PARTIAL refused_recipients={len(refused)}")
+    return msg["Message-ID"]
+
+
 def send_email(item: Notification) -> bool:
-    """One SES send for this notification. Returns True on success; logs and returns False on any failure, never
-    raises. Recipients and credentials are never logged."""
+    """One send for this notification: Gmail SMTP when GMAIL_APP_PASS is set, else SES. A failed Gmail send does not
+    fall back to SES. Returns True on success; logs and returns False on any failure, never raises. Recipients and
+    credentials are never logged."""
     if not _email_enabled():
         return False
+    password = _gmail_app_password()
+    via = "gmail_smtp" if password else "ses"
     try:
         subject, body = format_email(item)
-        resp = _ses_client().send_email(
-            Source=_email_from(),
-            Destination={"ToAddresses": _email_to()},
-            Message={
-                "Subject": {"Data": subject, "Charset": "UTF-8"},
-                "Body": {"Text": {"Data": body, "Charset": "UTF-8"}},
-            },
-        )
-        logger.info(f"ALERT_EMAIL_SENT message_id={(resp or {}).get('MessageId', '-')}")
+        message_id = _send_via_gmail(subject, body, password) if password else _send_via_ses(subject, body)
+        logger.info(f"ALERT_EMAIL_SENT message_id={message_id} via={via}")
         return True
     except Exception as e:
         code = ""
         try:
-            code = (getattr(e, "response", None) or {}).get("Error", {}).get("Code", "")
+            code = (getattr(e, "response", None) or {}).get("Error", {}).get("Code", "") or getattr(e, "smtp_code", "")
         except Exception:
             pass
-        logger.error(f"ALERT_EMAIL_FAILED error={type(e).__name__}" + (f" code={code}" if code else ""))
+        logger.error(f"ALERT_EMAIL_FAILED error={type(e).__name__} via={via}" + (f" code={code}" if code else ""))
     return False
 
 
