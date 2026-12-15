@@ -74,7 +74,8 @@ CI_EVENTS_MONGO_SHOP_NAME_MAP = {
     "vama": "vama",
     "3tenx": "3tenx",
     "shylenew": "shyle",
-    "urban_hindu": "URBAN HINDU"
+    "urban_hindu": "URBAN HINDU",
+    "sorrysugar": "SORRYSUGAR",
 }
 
 
