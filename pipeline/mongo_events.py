@@ -59,6 +59,7 @@ CI_EVENTS_BRANDS = {
     "ajmalus",
     "ajmalbh",
     "urban_hindu",
+    "sorrysugar",
 }
 
 CI_EVENTS_MONGO_SHOP_NAME_MAP = {
