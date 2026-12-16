@@ -82,6 +82,12 @@ class BackfillStartupRegistrationTests(unittest.TestCase):
         self.assertEqual(register(sched, backfill_mode=False), "manual")
         sched.add_job.assert_not_called()
 
+    def test_minute_list_and_range_register_distinct_jobs(self):
+        sched = mock.Mock()
+        register(sched, groups={"0,30": [1], "0-30": [2]})
+        job_ids = {call.kwargs["id"] for call in sched.add_job.call_args_list}
+        self.assertEqual(job_ids, {"pipeline_job_group_0_30", "pipeline_job_group_0-30"})
+
     def test_unscheduled_brands_are_the_active_ones_missing_from_the_map(self):
         with mock.patch.object(ab, "active_brand_indices", [4, 1, 2, 3]):
             self.assertEqual(ab.unscheduled_brand_indices({1: "0,30", 3: "15,45"}), [2, 4])

@@ -24,7 +24,7 @@ Each brand is fully isolated — its own database, its own Shopify store, its ow
 
 ## How it runs
 
-- **Automatically**, every 10 minutes, via an internal scheduler (APScheduler).
+- **Automatically**, via APScheduler using each brand's configured cron minutes.
 - **On demand**, via `POST /trigger` (used for manual runs or by an external pipeline manager).
 - Packaged as a Docker container, deployed on an EC2 instance.
 
@@ -74,8 +74,8 @@ Other important flags:
 
 | Variable | Purpose |
 |---|---|
-| `SELF_RUN` | `true` = auto-run on schedule (every 10 minutes, or per `BRANDS_CRON_MAP` below; with `BACKFILL_MODE=true` one run at startup instead, see below); `false` = manual trigger only (even in backfill mode) |
-| `BRANDS_CRON_MAP` | Optional per-brand cron override, JSON `{"<brand_index>": "<minute-list>"}`, e.g. `{"3":"15,45","4":"15,45","1":"0,30","2":"0,30"}` runs brands 3/4 at :15/:45 past the hour and 1/2 at :00/:30. Any active brand **not** a key here (including every brand, if this is unset/empty) keeps running on the legacy every-10-min schedule - opt-in per brand. Read once at startup; changing it needs a restart. |
+| `SELF_RUN` | `true` runs the configured brand schedules, or runs one job at startup with `BACKFILL_MODE=true`. `false` uses manual triggers only. |
+| `BRANDS_CRON_MAP` | Optional JSON map of per-brand cron minute overrides, such as `{"3":"15,45","1":"0,30"}`. A missing, null, or blank override uses the brand's `pipelinecreds.cron` value from the brand-config API. Both sources are read at startup. |
 | `BACKFILL_MODE` | `true` = process a specific historical date window instead of "since last run". **Runs once, immediately, whenever the container starts (restart/rebuild)** and then stays idle until restarted or triggered; no recurring ticks (needs `SELF_RUN=true`) |
 | `BACKFILL_BRAND_INDICES` | Restrict a backfill run to specific brands |
 | `ORDER_FETCH_WINDOW_HOURS` | `24`. Order fetches (normal ticks, catch-up after downtime, backfills) are walked in ascending sub-windows of this many hours, each fetched, loaded and **released** before the next, so memory is bounded by one window instead of the whole date range. A window shorter than this (every normal 10-minute tick) is still one request. `0` = one unbounded window (the pre-fix behaviour). Lower it (e.g. `6`) for brands with very many orders per day |
@@ -245,7 +245,7 @@ This request runs in a background thread, so the pipeline doesn't wait for the c
 
 ### Per-brand cron groups
 
-With `BRANDS_CRON_MAP` set, each distinct cron value gets its own scheduler job (independent `max_instances=1`, so a slow run of one group never blocks another group's tick), plus the always-registered legacy fallback job (`pipeline_job`, every 10 minutes) for anything not in the map. A manual `/trigger` call — with or without `brandIds` — always runs as its own one-off job, so it can overlap with a brand's own cron group if the timing lines up; per-brand DB writes are upserts (`ON DUPLICATE KEY UPDATE`), so the worst case is duplicated work, not corrupted data.
+Each brand uses its nonempty `BRANDS_CRON_MAP` override first, then the `cron` field returned by the brand-config API. Values are cron minute expressions, so `0,30` runs at :00 and :30 each hour in Asia/Kolkata. Brands sharing the same expression run in one scheduler job with `max_instances=1`. A brand with no effective schedule or an invalid selected expression runs via `POST /trigger`. Restart the pipeline to pick up changes to either source. A manual trigger queues its own one-off job.
 
 ## Triggering a worker manually
 

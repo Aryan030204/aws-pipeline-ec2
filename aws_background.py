@@ -390,6 +390,7 @@ from pipeline.orchestration import (
     update_sessions_summary,
     process_single_brand,
     _parse_brands_cron_map,
+    _resolve_brand_cron_map,
     _group_brands_by_cron,
     _run_brand_group,
     _execute_pipeline_run,
@@ -960,9 +961,12 @@ def _test_brand_database_connection(brand_idx: int, brand_name: str) -> None:
             conn.execute(text("SELECT 1"))
 
 
-def initialize_brand_configs():
+def initialize_brand_configs() -> Dict[int, Any]:
+    """Initialize active brands and return their configured cron values by ID."""
     import tempfile
     import certifi
+
+    brand_config_crons: Dict[int, Any] = {}
 
     def _trunc(val: Any, length: int = 4) -> str:
         s = str(val) if val is not None else ""
@@ -1239,6 +1243,8 @@ def initialize_brand_configs():
                     discovery_status["failed_brands"][str(brand_name)] = (
                         "database setup failed at startup (engine, pool or connection test; see the log)"
                     )
+                else:
+                    brand_config_crons[brand_idx] = config.get("cron")
             except RDSProxyValidationError:
                 raise
             except Exception as e:
@@ -1264,6 +1270,7 @@ def initialize_brand_configs():
     logger.info(f"RDS Proxy enforcement: {'enabled' if REQUIRE_RDS_PROXY and not TEST_MODE else 'disabled'}")
     logger.info(f"Startup connection test: {'enabled' if DB_TEST_ON_STARTUP else 'disabled'}")
     log_db_connection_metrics("DB_CONNECTION_METRICS_STARTUP")
+    return brand_config_crons
 
 
 def report_discovery_outcome(brands_cron_map: dict) -> None:
@@ -1275,10 +1282,10 @@ def report_discovery_outcome(brands_cron_map: dict) -> None:
             return
         scheduled = sorted(brands_cron_map or {})
         if discovery_status.get("ok") is not False and not active_brand_indices and scheduled and SELF_RUN:
-            # The brand list came back empty although BRANDS_CRON_MAP schedules brands: nothing will be processed.
+            # The brand list came back empty although the effective schedule includes brands.
             discovery_status["ok"] = False
             discovery_status["error"] = discovery_status.get("error") or (
-                f"brands API returned no active brands, but BRANDS_CRON_MAP schedules brands {scheduled}"
+                f"brands API returned no active brands, but the schedule includes brands {scheduled}"
             )
         if discovery_status.get("ok") is False:
             failed = discovery_status.get("failed_brands") or {}
@@ -1316,9 +1323,8 @@ def register_pipeline_schedule(sched, self_run: bool, backfill_mode: bool, brand
                       window on every tick (and ingest nothing new, because the fetch is the window, not "since
                       the last order"), so the backfill is a single run; set BACKFILL_MODE=false and restart to
                       resume the regular schedule.
-      "regular"       one cron job per distinct BRANDS_CRON_MAP group. There is no fallback job: an active brand
-                      with no map entry is not scheduled and runs only via POST /trigger.
-      SELF_RUN=true with an empty BRANDS_CRON_MAP registers nothing and also returns "manual".
+      "regular"       one cron job per distinct minute expression after applying the env overrides.
+      SELF_RUN=true with no effective schedules also returns "manual".
     """
     if not self_run:
         return "manual"
@@ -1341,7 +1347,7 @@ def register_pipeline_schedule(sched, self_run: bool, backfill_mode: bool, brand
         return "backfill_once"
 
     for cron_value, group_indices in brand_cron_groups.items():
-        sanitized = "".join(ch if ch.isalnum() else "_" for ch in cron_value)
+        job_suffix = cron_value.replace(",", "_")
         sched.add_job(
             _run_brand_group(group_indices),
             "cron",
@@ -1351,14 +1357,14 @@ def register_pipeline_schedule(sched, self_run: bool, backfill_mode: bool, brand
             max_instances=1,
             misfire_grace_time=120,
             replace_existing=True,
-            id=f"pipeline_job_group_{sanitized}",
+            id=f"pipeline_job_group_{job_suffix}",
         )
 
     return "regular" if brand_cron_groups else "manual"
 
 
 def unscheduled_brand_indices(brands_cron_map: dict) -> List[int]:
-    """Active brands with no BRANDS_CRON_MAP entry: these are never run automatically, only via POST /trigger."""
+    """Active brands without an effective cron schedule."""
     return sorted(i for i in active_brand_indices if i not in brands_cron_map)
 
 
@@ -1366,12 +1372,8 @@ def unscheduled_brand_indices(brands_cron_map: dict) -> List[int]:
 # Main
 # ---------------------------
 if __name__ == "__main__":
-    initialize_brand_configs()
-
-    # BRANDS_CRON_MAP is the only automatic schedule: each brand runs on its
-    # own minute-list (see pipeline/orchestration.py's _parse_brands_cron_map).
-    # A brand not in the map is not scheduled and runs only via POST /trigger.
-    brands_cron_map = _parse_brands_cron_map()
+    brand_config_crons = initialize_brand_configs()
+    brands_cron_map = _resolve_brand_cron_map(brand_config_crons)
     brand_cron_groups = _group_brands_by_cron(brands_cron_map)
     report_discovery_outcome(brands_cron_map)
 
@@ -1392,7 +1394,7 @@ if __name__ == "__main__":
         for cron_value, group_indices in brand_cron_groups.items():
             logger.info(f"   - Schedule: brands {group_indices} at minute {cron_value} every hour")
     elif SELF_RUN:
-        logger.warning("   - Schedule: NONE - BRANDS_CRON_MAP is empty, so no brand runs automatically (POST /trigger only)")
+        logger.warning("   - Schedule: MANUAL ONLY (no valid brand cron schedules configured)")
     else:
         logger.info("   - Schedule: MANUAL ONLY (SELF_RUN=false)")
         if BACKFILL_MODE:
@@ -1405,8 +1407,7 @@ if __name__ == "__main__":
         unscheduled = unscheduled_brand_indices(brands_cron_map)
         if unscheduled:
             logger.warning(
-                f"Active brands {unscheduled} have no BRANDS_CRON_MAP entry: they are NOT scheduled and run "
-                "only via POST /trigger"
+                f"Active brands {unscheduled} have no valid cron schedule and run only via POST /trigger"
             )
 
     if DISCOUNT_DASHBOARD_ONLY_MODE:

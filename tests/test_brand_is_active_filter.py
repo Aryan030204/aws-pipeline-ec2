@@ -125,9 +125,9 @@ class BrandIsActiveFilterTests(unittest.TestCase):
     @staticmethod
     def _fake_fetch_brand_config(brand_id):
         if str(brand_id) == "1":
-            return dict(BASE_CONFIG, is_active=True)
+            return dict(BASE_CONFIG, is_active=True, cron="0,30")
         if str(brand_id) == "2":
-            return dict(BASE_CONFIG, brand_name="Inactive Brand", brand_tag="inactive-brand", is_active=False)
+            return dict(BASE_CONFIG, brand_name="Inactive Brand", brand_tag="inactive-brand", is_active=False, cron="15,45")
         if str(brand_id) == "3":
             return dict(BASE_CONFIG, brand_name="Missing Flag Brand", brand_tag="missing-flag")
         raise AssertionError(f"Unexpected brand id {brand_id}")
@@ -158,9 +158,10 @@ class BrandIsActiveFilterTests(unittest.TestCase):
             mock.patch.object(aws_background, "_validate_rds_proxy_host"), \
             mock.patch.object(aws_background, "_create_sqlalchemy_engine_for_brand", return_value=DummyEngine()), \
             mock.patch.object(aws_background.logger, "info") as mock_info:
-            aws_background.initialize_brand_configs()
+            brand_config_crons = aws_background.initialize_brand_configs()
 
         self.assertEqual(aws_background.active_brand_indices, [1])
+        self.assertEqual(brand_config_crons, {1: "0,30"})
         self.assertEqual(len(decrypt_calls), 3)
         self.assertIn(1, aws_background.brand_db_configs)
         self.assertIn(1, aws_background.sqlalchemy_engines)

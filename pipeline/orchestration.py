@@ -2,7 +2,7 @@
 Per-brand pipeline orchestration: session/web-vitals refresh
 (update_sessions_summary), the full per-brand order ETL pass
 (process_single_brand), the top-level job runner invoked by the
-BRANDS_CRON_MAP group jobs and manual triggers (_execute_pipeline_run), and the Flask routes
+cron group jobs and manual triggers (_execute_pipeline_run), and the Flask routes
 (/trigger, /health).
 """
 
@@ -19,6 +19,7 @@ from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
 
 import mysql.connector
+from apscheduler.triggers.cron import CronTrigger
 from flask import jsonify, request
 
 from bundle_rollups import execute_bundle_rollups_incremental, is_bundle_rollup_brand
@@ -1101,16 +1102,7 @@ def _process_single_brand_body(brand_index: int, job_id: Optional[str] = None) -
 # Job runner
 # ---------------------------
 def _parse_brands_cron_map() -> Dict[int, str]:
-    """
-    BRANDS_CRON_MAP (JSON {"<brand_index>": "<minute-list>"}) is the
-    pipeline's only automatic schedule - e.g. {"3": "15,45", "1": "0,30"}
-    runs brand 3 at :15/:45 and brand 1 at :00/:30. Values are minute-lists
-    only (hourly, no hour/day fields). Invalid JSON, a non-dict, or a
-    non-numeric key is logged and skipped rather than raising. A brand not
-    present here (including every brand, when the map is empty/unset) is
-    not scheduled at all and runs only via POST /trigger; a startup warning
-    names those brands. Read once at startup; changing it needs a restart.
-    """
+    """Read the per-brand cron minute overrides from the environment."""
     raw = os.environ.get("BRANDS_CRON_MAP", "{}")
     try:
         parsed = json.loads(raw)
@@ -1129,8 +1121,28 @@ def _parse_brands_cron_map() -> Dict[int, str]:
         except (TypeError, ValueError):
             logger.warning(f"Ignoring non-numeric BRANDS_CRON_MAP key: {key!r}")
             continue
-        result[brand_index] = str(value).strip()
+        cron_value = str(value).strip() if value is not None else ""
+        if cron_value:
+            result[brand_index] = cron_value
     return result
+
+
+def _resolve_brand_cron_map(brand_config_crons: Dict[int, Any]) -> Dict[int, str]:
+    """Use the env override first, then the brand config's cron minute expression."""
+    overrides = _parse_brands_cron_map()
+    schedules: Dict[int, str] = {}
+    for brand_index, value in {**brand_config_crons, **overrides}.items():
+        cron_value = str(value).strip() if value is not None else ""
+        if not cron_value:
+            continue
+        try:
+            CronTrigger(minute=cron_value, second=0, timezone=IST)
+        except ValueError as exc:
+            source = "BRANDS_CRON_MAP" if brand_index in overrides else "brand config cron"
+            logger.warning("Invalid cron schedule for brand %s in %s: %s", brand_index, source, exc)
+            continue
+        schedules[brand_index] = cron_value
+    return schedules
 
 
 def _group_brands_by_cron(cron_map: Dict[int, str]) -> Dict[str, List[int]]:
@@ -1478,7 +1490,7 @@ def _execute_pipeline_run(target_indices: List[int], run_id: Optional[str] = Non
 
 def _run_brand_group(brand_indices: List[int]):
     """
-    Builds one no-argument callable per distinct BRANDS_CRON_MAP cron value,
+    Builds one no-argument callable per distinct effective cron value,
     for scheduler.add_job - brand_indices is that group's fixed brand-index
     list (captured at registration time); at call time it's intersected with
     the live active_brand_indices, so a brand deactivated later is simply
@@ -1516,7 +1528,7 @@ def manual_trigger():
     Expects 'x-pipeline-key' header for authentication and a JSON body with
     'runId' provided by the pipeline manager. Optional 'brandIds' (a list,
     or a single 'brandId') restricts the run to just those brands,
-    independent of BRANDS_CRON_MAP grouping - omitted, it runs every active
+    independent of cron grouping - omitted, it runs every active
     brand, same as before this option existed.
     """
     auth_key = request.headers.get("x-pipeline-key")

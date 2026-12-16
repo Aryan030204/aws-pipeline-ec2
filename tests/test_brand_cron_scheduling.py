@@ -51,6 +51,19 @@ class GroupBrandsByCronTests(unittest.TestCase):
         self.assertEqual(groups["0,30"], [1, 6, 8])
 
 
+class ResolveBrandCronMapTests(unittest.TestCase):
+    def test_env_override_wins_and_other_brands_use_their_config(self):
+        with mock.patch.dict(os.environ, {"BRANDS_CRON_MAP": '{"1":"15,45","2":null,"3":" "}'}):
+            schedules = orchestration._resolve_brand_cron_map({1: "0,30", 2: "0,30", 3: "0,30", 4: None, 18: "0,30"})
+        self.assertEqual(orchestration._group_brands_by_cron(schedules), {"15,45": [1], "0,30": [2, 3, 18]})
+
+    def test_invalid_selected_schedule_does_not_block_other_brands(self):
+        with mock.patch.dict(os.environ, {"BRANDS_CRON_MAP": '{"1":"60"}'}), mock.patch.object(orchestration.logger, "warning") as warning:
+            schedules = orchestration._resolve_brand_cron_map({1: "0,30", 2: "15 * * * *", 18: "0,30"})
+        self.assertEqual(schedules, {18: "0,30"})
+        self.assertEqual(warning.call_count, 2)
+
+
 class GetLastOrderTests(unittest.TestCase):
     """A DB error used to come back as None, which the order stream logs as "No initial data ... Skipping": TMC's
     orders silently stopped syncing. It must surface as an error instead."""
