@@ -139,6 +139,7 @@ from pipeline.state import (
     discovery_status,
 )
 from pipeline import alerts
+from pipeline import shopify_auth
 from pipeline.schema_migrations import (
     ensure_user_agent_column,
     ensure_landing_page_columns,
@@ -1050,6 +1051,7 @@ def initialize_brand_configs():
         os.environ[f"BRAND_NAME_{brand_idx}"] = brand_name
         os.environ[f"SHOP_NAME_{brand_idx}"] = shop_name
         os.environ[f"ACCESS_TOKEN_{brand_idx}"] = access_token
+        shopify_auth.register(shop_name, brand_idx)  # brand_idx is the pipelinecreds brand_id
         os.environ[f"API_VERSION_{brand_idx}"] = api_version
         os.environ[f"BRAND_TAG_{brand_idx}"] = brand_tag
         os.environ[f"DB_DATABASE_{brand_idx}"] = db_name

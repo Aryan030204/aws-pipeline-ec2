@@ -10,11 +10,24 @@ import os
 from datetime import datetime, timedelta
 from typing import Any, Dict, Iterable, List, Tuple
 
+from pipeline import shopify_auth
+from pipeline.shopify_auth import ShopifyAuthError, ShopifyFetchError
 from pipeline.state import logger
 from pipeline.db import get_db_cursor, executemany_chunked, timed
 from pipeline.schema_migrations import ensure_summary_tables
 from pipeline.shopifyql_sessions import _format_shopifyql_table, _make_shopifyql_session
 from pipeline.shopify_orders import _dates_in_clause
+
+
+def _shopifyql_rows(resp) -> List[Dict[str, Any]]:
+    """The query's rows. A failed query raises: it is not the same as a day without sessions."""
+    if resp.status_code != 200:
+        raise ShopifyFetchError(f"ShopifyQL returned HTTP {resp.status_code}")
+    body = resp.json()
+    result = (body.get("data") or {}).get("shopifyqlQuery")
+    if body.get("errors") or result is None:
+        raise ShopifyFetchError(f"ShopifyQL query failed: {str(body.get('errors'))[:300]}")
+    return _format_shopifyql_table(result.get("tableData"))
 
 
 def fetch_shopify_utm_sessions_daily(
@@ -58,14 +71,21 @@ def fetch_shopify_utm_sessions_daily(
 
     session = _make_shopifyql_session()
     try:
-        resp = session.post(url, headers=headers, data=json.dumps(payload), timeout=60)
-        if resp.status_code != 200:
-            return []
-        body = resp.json()
-        table_data = body.get("data", {}).get("shopifyqlQuery", {}).get("tableData")
-        return _format_shopifyql_table(table_data)
-    except:
-        return []
+        resp = shopify_auth.send(
+            shop_name,
+            access_token,
+            lambda token: session.post(
+                url,
+                headers={**headers, "X-Shopify-Access-Token": token},
+                data=json.dumps(payload),
+                timeout=60,
+            ),
+        )
+        return _shopifyql_rows(resp)
+    except ShopifyFetchError:
+        raise
+    except Exception as e:
+        raise ShopifyFetchError(f"ShopifyQL request failed: {type(e).__name__}") from e
     finally:
         try:
             session.close()
@@ -460,14 +480,21 @@ def fetch_shopify_referrer_sessions_daily(
 
     session = _make_shopifyql_session()
     try:
-        resp = session.post(url, headers=headers, data=json.dumps(payload), timeout=60)
-        if resp.status_code != 200:
-            return []
-        body = resp.json()
-        table_data = body.get("data", {}).get("shopifyqlQuery", {}).get("tableData")
-        return _format_shopifyql_table(table_data)
-    except:
-        return []
+        resp = shopify_auth.send(
+            shop_name,
+            access_token,
+            lambda token: session.post(
+                url,
+                headers={**headers, "X-Shopify-Access-Token": token},
+                data=json.dumps(payload),
+                timeout=60,
+            ),
+        )
+        return _shopifyql_rows(resp)
+    except ShopifyFetchError:
+        raise
+    except Exception as e:
+        raise ShopifyFetchError(f"ShopifyQL request failed: {type(e).__name__}") from e
     finally:
         try:
             session.close()

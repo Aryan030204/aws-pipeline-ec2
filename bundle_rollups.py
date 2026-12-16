@@ -8,6 +8,8 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import requests
 
+from pipeline import shopify_auth
+
 
 logger = logging.getLogger(__name__)
 
@@ -120,7 +122,16 @@ def fetch_dynamic_bundle_products(
                     "searchQuery": search_query,
                 },
             }
-            response = session.post(url, headers=headers, data=json.dumps(payload), timeout=60)
+            response = shopify_auth.send(
+                shop_name,
+                access_token,
+                lambda token: session.post(
+                    url,
+                    headers={**headers, "X-Shopify-Access-Token": token},
+                    data=json.dumps(payload),
+                    timeout=60,
+                ),
+            )
             response.raise_for_status()
             body = response.json()
             if body.get("errors"):

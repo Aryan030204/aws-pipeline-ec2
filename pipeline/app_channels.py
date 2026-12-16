@@ -19,6 +19,7 @@ import os
 import re
 from typing import Dict, Iterable, Optional, Tuple
 
+from pipeline import shopify_auth
 from pipeline.mongo_util import mongo_query_max_time_ms
 from pipeline.state import http_session, logger
 
@@ -114,11 +115,15 @@ def lookup_app_names(
     )
     url = f"https://{shop_name}.myshopify.com/admin/api/{GRAPHQL_API_VERSION}/graphql.json"
     try:
-        resp = http_session.post(
-            url,
-            json={"query": f"query {{\n{fields}\n}}"},
-            headers={"X-Shopify-Access-Token": access_token, "Content-Type": "application/json"},
-            timeout=30,
+        resp = shopify_auth.send(
+            shop_name,
+            access_token,
+            lambda token: http_session.post(
+                url,
+                json={"query": f"query {{\n{fields}\n}}"},
+                headers={"X-Shopify-Access-Token": token, "Content-Type": "application/json"},
+                timeout=30,
+            ),
         )
         if resp.status_code != 200:
             logger.warning(f"[{brand_name}] app name lookup failed: HTTP {resp.status_code}")

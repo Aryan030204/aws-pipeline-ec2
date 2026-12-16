@@ -17,6 +17,8 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+from pipeline import shopify_auth
+from pipeline.shopify_auth import ShopifyAuthError, ShopifyFetchError
 from pipeline.state import IST, logger
 from pipeline.db import get_db_cursor, revive_connection, timed
 from pipeline.region import normalize_state_name
@@ -169,6 +171,8 @@ def fetch_shopify_sessions_via_shopifyql(
     client = _ShopifyQLClient(shop_name, access_token, "sessions")
     try:
         rows = client.rows(shopify_ql, date_clause)
+        if rows is None:
+            raise ShopifyFetchError("ShopifyQL sessions query failed (see the log)")
         if not rows:
             logger.info("ShopifyQL sessions: 0 rows returned for today")
             return []
@@ -195,12 +199,12 @@ def fetch_shopify_sessions_via_shopifyql(
         logger.info(f"✅ ShopifyQL sessions received {len(results)} daily rows")
         return results
 
-    except BrandRunTimeout:
+    except (BrandRunTimeout, ShopifyFetchError):
         raise
     except Exception as e:
         logger.error(f"❌ Exception while calling ShopifyQL sessions: {e}")
         traceback.print_exc()
-        return []
+        raise ShopifyFetchError(f"ShopifyQL sessions failed: {type(e).__name__}") from e
     finally:
         client.close()
 
@@ -246,6 +250,8 @@ def fetch_shopify_hourly_sessions_via_shopifyql(
     client = _ShopifyQLClient(shop_name, access_token, "hourly sessions")
     try:
         rows = client.rows(shopify_ql, date_clause)
+        if rows is None:
+            raise ShopifyFetchError("ShopifyQL hourly sessions query failed (see the log)")
         if not rows:
             return []
 
@@ -310,11 +316,11 @@ def fetch_shopify_hourly_sessions_via_shopifyql(
             f"✅ ShopifyQL hourly received {len(rows)} raw rows, aggregated into {len(results)} hourly records"
         )
         return results
-    except BrandRunTimeout:
+    except (BrandRunTimeout, ShopifyFetchError):
         raise
     except Exception as e:
         logger.error(f"❌ ShopifyQL hourly exception: {e}")
-        return []
+        raise ShopifyFetchError(f"ShopifyQL hourly sessions failed: {type(e).__name__}") from e
     finally:
         client.close()
 
@@ -433,6 +439,8 @@ class _ShopifyQLClient:
     THROTTLED replies instead of dropping the data."""
 
     def __init__(self, shop_name: str, access_token: str, label: str):
+        self.shop_name = shop_name
+        self.access_token = access_token
         self.url = f"https://{shop_name}.myshopify.com/admin/api/2025-10/graphql.json"
         self.headers = {"Content-Type": "application/json", "X-Shopify-Access-Token": access_token}
         self.label = label
@@ -459,8 +467,19 @@ class _ShopifyQLClient:
             for attempt in range(1, 4):
                 try:
                     with timed(f"ShopifyQL {self.label} fetch ({what}) [attempt {attempt}/3]"):
-                        resp = self.session.post(self.url, headers=self.headers, data=json.dumps(payload), timeout=60)
+                        resp = shopify_auth.send(
+                            self.shop_name,
+                            self.access_token,
+                            lambda token: self.session.post(
+                                self.url,
+                                headers={**self.headers, "X-Shopify-Access-Token": token},
+                                data=json.dumps(payload),
+                                timeout=60,
+                            ),
+                        )
                     break
+                except ShopifyAuthError:
+                    raise
                 except Exception as e:
                     logger.warning(f"⚠️ Attempt {attempt}/3 failed: {e}")
                     self.close()
@@ -529,6 +548,7 @@ def _fetch_city_rows(
     client = _ShopifyQLClient(shop_name, access_token, label)
     all_rows: List[Dict[str, Any]] = []
     truncated_days: List[str] = []
+    failed_days: List[str] = []
     truncated = False  # any day of the range may be missing rows
     day_truncated = False  # the day being fetched may be missing rows
 
@@ -576,6 +596,7 @@ def _fetch_city_rows(
             day_truncated = False
             rows = client.rows(_city_query(day, hourly), day or "today")
             if rows is None:
+                failed_days.append(day or "today")
                 continue  # that day keeps its stored rows (nothing of it is replaced); logged above
             if len(rows) >= CITY_QUERY_ROW_LIMIT:
                 logger.info(
@@ -612,6 +633,8 @@ def _fetch_city_rows(
         client.close()
 
     if status is not None:
+        if failed_days:
+            status["failed_days"] = failed_days
         status["truncated"] = truncated
         if truncated_days:
             status["truncated_days"] = truncated_days
@@ -666,11 +689,11 @@ def fetch_shopify_daily_city_sessions_via_shopifyql(
             f"✅ ShopifyQL daily city sessions received {len(rows)} raw rows, aggregated into {len(results)} records"
         )
         return results
-    except BrandRunTimeout:
+    except (BrandRunTimeout, ShopifyFetchError):
         raise
     except Exception as e:
         logger.error(f"❌ ShopifyQL daily city sessions exception: {e}")
-        return []
+        raise ShopifyFetchError(f"ShopifyQL daily city sessions failed: {type(e).__name__}") from e
 
 
 def fetch_shopify_hourly_city_sessions_via_shopifyql(
@@ -735,11 +758,11 @@ def fetch_shopify_hourly_city_sessions_via_shopifyql(
             f"✅ ShopifyQL hourly city sessions received {len(rows)} raw rows, aggregated into {len(results)} records"
         )
         return results
-    except BrandRunTimeout:
+    except (BrandRunTimeout, ShopifyFetchError):
         raise
     except Exception as e:
         logger.error(f"❌ ShopifyQL hourly city sessions exception: {e}")
-        return []
+        raise ShopifyFetchError(f"ShopifyQL hourly city sessions failed: {type(e).__name__}") from e
 
 
 def update_hourly_sessions_summary_from_shopifyql(
@@ -991,6 +1014,8 @@ def _warn_truncated(brand_name: str, kind: str, days=None) -> None:
 
 
 def _report_incomplete(status, kind: str, problems: Optional[List[str]]) -> None:
+    if problems is not None and status.get("failed_days"):
+        problems.append(f"{kind} city sessions could not be fetched for {', '.join(status['failed_days'])}")
     if problems is not None and status.get("truncated"):
         days = status.get("truncated_days")
         problems.append(

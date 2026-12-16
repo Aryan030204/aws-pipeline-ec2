@@ -26,6 +26,8 @@ import requests
 from sqlalchemy import Column, DateTime, Float, Integer, MetaData, String, Table, Text, bindparam, text
 from sqlalchemy.exc import SQLAlchemyError
 
+from pipeline import shopify_auth
+from pipeline.shopify_auth import ShopifyAuthError, ShopifyFetchError
 from pipeline.state import (
     logger,
     active_brand_indices,
@@ -108,7 +110,9 @@ async def fetch_orders_async(
     past orders that were never fetched."""
     if status is not None:
         status["complete"] = True
+    access_token = shopify_auth.current_token(api_base_url, access_token)
     headers = {"X-Shopify-Access-Token": access_token}
+    auth_retried = False
     order_list: List[Dict] = []
 
     # Ensure refunds/cancel snapshots are present
@@ -168,6 +172,16 @@ async def fetch_orders_async(
                         continue
                     consecutive_429 = 0
 
+                    if response.status == 401 and not auth_retried:
+                        auth_retried = True
+                        try:
+                            headers["X-Shopify-Access-Token"] = await asyncio.to_thread(
+                                shopify_auth.refresh, api_base_url, headers["X-Shopify-Access-Token"]
+                            )
+                            continue  # the same page, once, with the new token
+                        except ShopifyAuthError as e:
+                            logger.error(f"Error fetching orders: {e}")  # handled as the HTTP 401 below
+
                     if response.status != 200:
                         logger.error(f"Failed to fetch data: {response.status}")
                         if status is not None:
@@ -179,6 +193,7 @@ async def fetch_orders_async(
                             )
                         break
 
+                    auth_retried = False
                     data = await response.json()
                     orders = data.get("orders", [])
                     if not orders:
@@ -1349,7 +1364,16 @@ def _fetch_product_sold_units_from_shopifyql(
     last_exc: Optional[Exception] = None
     for attempt in range(1, 4):
         try:
-            resp = session.post(url, headers=headers, data=json.dumps(payload), timeout=60)
+            resp = shopify_auth.send(
+                shop_name,
+                access_token,
+                lambda token: session.post(
+                    url,
+                    headers={**headers, "X-Shopify-Access-Token": token},
+                    data=json.dumps(payload),
+                    timeout=60,
+                ),
+            )
             if resp.status_code != 200:
                 logger.warning(
                     f"⚠️ Product sold-units ShopifyQL HTTP {resp.status_code} for product {product_id}, {days}d"
@@ -1376,6 +1400,8 @@ def _fetch_product_sold_units_from_shopifyql(
                 return 0
 
             return _extract_inventory_units_sold(table_data)
+        except ShopifyAuthError:
+            raise
         except Exception as e:
             last_exc = e
             logger.warning(
@@ -1387,7 +1413,8 @@ def _fetch_product_sold_units_from_shopifyql(
         logger.error(
             f"❌ Product sold-units fetch failed after retries for product {product_id}, {days}d: {last_exc}"
         )
-    return 0
+    # A failure must not be stored as "0 units sold": the baseline is only written once.
+    raise ShopifyFetchError(f"sold units for product {product_id} ({days}d) could not be fetched")
 
 
 def upsert_products_sold_units_daily_from_orders(
@@ -1460,24 +1487,25 @@ def upsert_products_sold_units_daily_from_orders(
         new_product_ids = [pid for pid in product_ids if pid not in existing_product_ids]
 
         baseline_by_product: Dict[int, Dict[str, int]] = {}
+        failed_baselines: Set[int] = set()  # not written now, so the next run fetches them again
         if new_product_ids:
             session = _make_shopifyql_session()
             try:
                 for pid in new_product_ids:
-                    sold_7d = _fetch_product_sold_units_from_shopifyql(
-                        shop_name, access_token, pid, 7, session
-                    )
-                    sold_30d = _fetch_product_sold_units_from_shopifyql(
-                        shop_name, access_token, pid, 30, session
-                    )
-                    sold_90d = _fetch_product_sold_units_from_shopifyql(
-                        shop_name, access_token, pid, 90, session
-                    )
-                    baseline_by_product[pid] = {
-                        "7d": sold_7d,
-                        "30d": sold_30d,
-                        "90d": sold_90d,
-                    }
+                    try:
+                        baseline_by_product[pid] = {
+                            f"{days}d": _fetch_product_sold_units_from_shopifyql(
+                                shop_name, access_token, pid, days, session
+                            )
+                            for days in (7, 30, 90)
+                        }
+                    except ShopifyAuthError as e:
+                        logger.error(f"❌ [{brand_name}] sold-units baselines not fetched: {e}")
+                        failed_baselines.update(set(new_product_ids) - set(baseline_by_product))
+                        break
+                    except ShopifyFetchError as e:
+                        logger.error(f"❌ [{brand_name}] {e}")
+                        failed_baselines.add(pid)
             finally:
                 try:
                     session.close()
@@ -1515,6 +1543,8 @@ def upsert_products_sold_units_daily_from_orders(
         upsert_rows = []
 
         for (pid, vid), delta in pair_window_qty.items():
+            if pid in failed_baselines:
+                continue
             if pid in baseline_by_product:
                 # First-time product: use ShopifyQL baseline windows.
                 target_7d = baseline_by_product[pid]["7d"]
@@ -1531,7 +1561,7 @@ def upsert_products_sold_units_daily_from_orders(
 
         if not upsert_rows:
             logger.info(f"[{brand_name}] No rows to upsert in products_sold_units_daily")
-            return
+            return len(failed_baselines)
 
         executemany_chunked(
             cursor,
@@ -1557,8 +1587,9 @@ def upsert_products_sold_units_daily_from_orders(
 
         logger.info(
             f"✅ [{brand_name}] Upserted {len(upsert_rows)} rows into products_sold_units_daily "
-            f"(new products fetched via ShopifyQL: {len(new_product_ids)})"
+            f"(new products fetched via ShopifyQL: {len(baseline_by_product)})"
         )
+        return len(failed_baselines)
 
     except Exception as e:
         logger.error(

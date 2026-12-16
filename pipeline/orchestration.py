@@ -6,6 +6,7 @@ BRANDS_CRON_MAP group jobs and manual triggers (_execute_pipeline_run), and the 
 (/trigger, /health).
 """
 
+import functools
 import json
 import os
 import time
@@ -86,6 +87,7 @@ from pipeline.summary_incremental import (
     push_web_vitals_metrics_to_qstash,
 )
 from pipeline.web_vitals import sync_web_vitals_summary
+from pipeline.shopify_auth import ShopifyFetchError
 from pipeline.shopifyql_sessions import (
     update_daily_city_sessions_summary_from_shopifyql,
     update_hourly_city_sessions_summary_from_shopifyql,
@@ -171,6 +173,16 @@ def ensure_session_tables(cursor, connection) -> None:
     connection.commit()
 
 
+def _report_sessions_failure(brand_name: str, problems: List[str], what: str, error: Exception) -> None:
+    """A Shopify fetch that failed is a run error, never a day without sessions."""
+    logger.error(f"❌ {what} for {brand_name} not fetched: {error}")
+    problems.append(f"{what}: {error}")
+    alerts.report(
+        alerts.BRAND_FAILED, brand=brand_name, component="sessions",
+        error_message=f"{what} could not be fetched from Shopify: {error}",
+    )
+
+
 def update_sessions_summary(
     brand_index: int,
     brand_name: str,
@@ -205,33 +217,44 @@ def update_sessions_summary(
             # sessions numbers must not be backfilled - only "since last run"
             # incremental updates for these two. City-wise, web vitals,
             # checkout-initiated/buy-now events etc. below are unaffected.
+            sessions_failed = False
+            fetch_failed = functools.partial(_report_sessions_failure, brand_name, problems)
+
             if aws_background.is_backfill_active_for(brand_index):
                 logger.info(
                     f"⏭️ Skipping overall sessions/ATC sessions sync for {brand_name}: "
                     "backfill mode is active"
                 )
             else:
-                sessions_synced, atc_sessions_synced = update_sessions_summary_from_shopifyql(
-                    brand_index=brand_index,
-                    brand_name=brand_name,
-                    shop_name=shop_name,
-                    api_version=api_version,
-                    access_token=access_token,
-                    tz=tz,
-                    cursor=cursor,
-                    connection=connection,
-                ) or (0, 0)
+                try:
+                    sessions_synced, atc_sessions_synced = update_sessions_summary_from_shopifyql(
+                        brand_index=brand_index,
+                        brand_name=brand_name,
+                        shop_name=shop_name,
+                        api_version=api_version,
+                        access_token=access_token,
+                        tz=tz,
+                        cursor=cursor,
+                        connection=connection,
+                    ) or (0, 0)
+                except ShopifyFetchError as e:
+                    sessions_failed = True
+                    fetch_failed("daily sessions", e)
 
-                update_hourly_sessions_summary_from_shopifyql(
-                    brand_index=brand_index,
-                    brand_name=brand_name,
-                    shop_name=shop_name,
-                    api_version=api_version,
-                    access_token=access_token,
-                    tz=tz,
-                    cursor=cursor,
-                    connection=connection,
-                )
+                try:
+                    update_hourly_sessions_summary_from_shopifyql(
+                        brand_index=brand_index,
+                        brand_name=brand_name,
+                        shop_name=shop_name,
+                        api_version=api_version,
+                        access_token=access_token,
+                        tz=tz,
+                        cursor=cursor,
+                        connection=connection,
+                    )
+                except ShopifyFetchError as e:
+                    sessions_failed = True
+                    fetch_failed("hourly sessions", e)
 
             # Skipped during backfill too - "no sessions/ATC sessions
             # backfill at all" covers city-wise as well as overall.
@@ -243,29 +266,36 @@ def update_sessions_summary(
                 city_daily_dates = set()
                 city_hourly_dates = set()
             else:
-                city_daily_dates = update_daily_city_sessions_summary_from_shopifyql(
-                    brand_index=brand_index,
-                    brand_name=brand_name,
-                    shop_name=shop_name,
-                    api_version=api_version,
-                    access_token=access_token,
-                    tz=tz,
-                    cursor=cursor,
-                    connection=connection,
-                    problems=problems,
-                )
+                city_daily_dates, city_hourly_dates = set(), set()
+                try:
+                    city_daily_dates = update_daily_city_sessions_summary_from_shopifyql(
+                        brand_index=brand_index,
+                        brand_name=brand_name,
+                        shop_name=shop_name,
+                        api_version=api_version,
+                        access_token=access_token,
+                        tz=tz,
+                        cursor=cursor,
+                        connection=connection,
+                        problems=problems,
+                    )
+                except ShopifyFetchError as e:
+                    fetch_failed("daily city sessions", e)
 
-                city_hourly_dates = update_hourly_city_sessions_summary_from_shopifyql(
-                    brand_index=brand_index,
-                    brand_name=brand_name,
-                    shop_name=shop_name,
-                    api_version=api_version,
-                    access_token=access_token,
-                    tz=tz,
-                    cursor=cursor,
-                    connection=connection,
-                    problems=problems,
-                )
+                try:
+                    city_hourly_dates = update_hourly_city_sessions_summary_from_shopifyql(
+                        brand_index=brand_index,
+                        brand_name=brand_name,
+                        shop_name=shop_name,
+                        api_version=api_version,
+                        access_token=access_token,
+                        tz=tz,
+                        cursor=cursor,
+                        connection=connection,
+                        problems=problems,
+                    )
+                except ShopifyFetchError as e:
+                    fetch_failed("hourly city sessions", e)
 
             # Checkout-initiated/buy-now event sync (ci_events, buy_now_events,
             # their variant tables) used to run here, querying alerts.sessions
@@ -309,8 +339,11 @@ def update_sessions_summary(
                 )
 
             revive_connection(connection)  # after the ShopifyQL / Mongo / QStash calls above
-            update_last_fetch_timestamp(cursor, connection, datetime.now(tz))
-            logger.info(f"✅ Sessions updated via ShopifyQL for {brand_name}")
+            if sessions_failed:
+                logger.error(f"Last-fetch timestamp not advanced for {brand_name}: sessions were not fetched")
+            else:
+                update_last_fetch_timestamp(cursor, connection, datetime.now(tz))
+                logger.info(f"✅ Sessions updated via ShopifyQL for {brand_name}")
 
             # --- SYNC: Ensure hour_wise_sales picks up these latest sessions ---
             today_str = datetime.now(tz).date().isoformat()
@@ -706,7 +739,7 @@ def _process_order_stream(
             break
 
     if product_units is not None:
-        upsert_products_sold_units_daily_from_orders(
+        failed_baselines = upsert_products_sold_units_daily_from_orders(
             brand_index=brand_index,
             orders_list=[],
             brand_name=brand_name,
@@ -716,6 +749,8 @@ def _process_order_stream(
             connection=connection,
             precomputed_units=product_units,
         )
+        if failed_baselines:
+            errors.append(f"sold-units baseline not fetched for {failed_baselines} product(s)")
 
     mem_probe.log_mem(f"order_stream_{process['type'].lower()}", brand_index, orders=total_orders, windows=total_windows)
     return _OrderStreamTotals(total_orders, affected_dates, rto_affected_dates)
