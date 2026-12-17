@@ -529,6 +529,88 @@ def _reset_index_state_for_tests() -> None:
         _indexes_failed_at.clear()
 
 
+# ---------------------------------------------------------------------------
+# Durable "dates that still need their CI / buy-now rollup" list.
+#
+# The rollups (hourly ci_events / buy_now_events, variant tables, overall_summary) are driven by the dates
+# of the events ingested in a cycle. That list used to live only in memory, but by the time the rollup runs
+# the watermark has moved on and the documents are deleted from Mongo - so a rollup that failed, or a worker
+# restart between ingest and rollup, lost those dates for good and the dashboard kept showing 0 / too few
+# checkouts. Dates are now written here BEFORE the source documents are deleted, and removed only after every
+# rollup of their range has committed; whatever is left is retried on the next cycle.
+# ---------------------------------------------------------------------------
+ROLLUP_PENDING_TABLE = "ci_rollup_pending_dates"
+# A date whose rollup keeps failing is retried this many cycles (15 min each, default 12 h), then left alone
+# until a new event for that date marks it again.
+ROLLUP_PENDING_MAX_ATTEMPTS = int(os.environ.get("MONGO_EVENTS_ROLLUP_MAX_ATTEMPTS", "48"))
+
+
+def _ensure_rollup_pending_table(cursor, connection) -> None:
+    cursor.execute(
+        f"""
+        CREATE TABLE IF NOT EXISTS {_quote(ROLLUP_PENDING_TABLE)} (
+            `rollup_date` DATE NOT NULL,
+            `marked_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            `attempts` INT NOT NULL DEFAULT 0,
+            PRIMARY KEY (`rollup_date`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+        """
+    )
+    connection.commit()
+
+
+def mark_rollup_dates(cursor, connection, dates) -> None:
+    """Records that these dates need a rollup (and resets their retry count). Commits."""
+    dates = sorted(set(dates))
+    if not dates:
+        return
+    _ensure_rollup_pending_table(cursor, connection)
+    for d in dates:
+        cursor.execute(
+            f"INSERT INTO {_quote(ROLLUP_PENDING_TABLE)} (`rollup_date`) VALUES (%s) "
+            f"ON DUPLICATE KEY UPDATE `attempts` = 0, `marked_at` = CURRENT_TIMESTAMP",
+            (d,),
+        )
+    connection.commit()
+
+
+def get_pending_rollup_dates(cursor, connection) -> "set":
+    _ensure_rollup_pending_table(cursor, connection)
+    cursor.execute(
+        f"SELECT `rollup_date` FROM {_quote(ROLLUP_PENDING_TABLE)} WHERE `attempts` < %s",
+        (ROLLUP_PENDING_MAX_ATTEMPTS,),
+    )
+    pending = set()
+    for row in cursor.fetchall() or []:
+        value = row["rollup_date"] if isinstance(row, dict) else row[0]
+        pending.add(value.date() if isinstance(value, datetime) else value)
+    return pending
+
+
+def _update_pending(cursor, connection, dates, set_clause: str) -> None:
+    dates = sorted(set(dates))
+    if not dates:
+        return
+    placeholders = ", ".join(["%s"] * len(dates))
+    cursor.execute(
+        f"{set_clause} WHERE `rollup_date` IN ({placeholders})",
+        tuple(dates),
+    )
+    connection.commit()
+
+
+def clear_rollup_dates(cursor, connection, dates) -> None:
+    """The rollup of these dates committed: they no longer need one."""
+    _update_pending(cursor, connection, dates, f"DELETE FROM {_quote(ROLLUP_PENDING_TABLE)}")
+
+
+def record_rollup_failure(cursor, connection, dates) -> None:
+    _update_pending(
+        cursor, connection, dates,
+        f"UPDATE {_quote(ROLLUP_PENDING_TABLE)} SET `attempts` = `attempts` + 1",
+    )
+
+
 def _flush_batch(
     cursor,
     connection,
@@ -841,12 +923,18 @@ def sync_mongo_events_raw_for_brand(
                 return
             flushed = _flush_batch(c, conn, catalog, current_batch, warned, log_prefix)
             upserted += flushed
+            batch_dates = set()
             for r in current_batch:
                 # Only checkout_initiated / buy_now events change what the rollups compute, so only
                 # their dates are reported back (every event type is still ingested above).
                 ist_dt = r.get("created_at_ist")
                 if ist_dt is not None and r.get("event_type") in ROLLUP_EVENT_TYPES:
                     affected_dates.add(ist_dt.date().isoformat())
+                    batch_dates.add(ist_dt.date())
+            if batch_dates and not explicit_window:
+                # Durable BEFORE the Mongo documents are deleted and the watermark moves: if this raises the
+                # documents stay in Mongo and the batch is simply read again next cycle.
+                mark_rollup_dates(c, conn, batch_dates)
             if MONGO_EVENTS_DELETE_INGESTED_DOCS:
                 try:
                     event_ids = [r["event_id"] for r in current_batch]

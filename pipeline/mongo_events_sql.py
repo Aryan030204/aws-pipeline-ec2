@@ -483,13 +483,13 @@ def update_overall_summary_event_columns_sql(
     brand_key: Optional[str] = None,
     cursor=None,
     connection=None,
-) -> None:
+) -> bool:
     if _brand_gate(brand_name, brand_key, "overall_summary event totals") is None:
-        return
+        return True  # not a CI brand: nothing to roll up
 
     tz = aws_background.get_brand_timezone(brand_index)
 
-    def _do(c, conn) -> None:
+    def _do(c, conn) -> bool:
         try:
             ci_counts = _fetch_daily_unique_pair_event_counts_from_sql(
                 c, start_date, end_date, "checkout_initiated", tz
@@ -499,21 +499,22 @@ def update_overall_summary_event_columns_sql(
             )
         except Exception as e:
             logger.error(f"Error fetching overall_summary event totals for {brand_name}: {e}")
-            return
+            return False
         # Targeted upsert (date, ci_events, buy_now_events only) - does not
         # touch any other overall_summary column, so it never clobbers the
         # order-driven columns written elsewhere.
         _upsert_overall_summary_event_totals(c, conn, start_date, end_date, ci_counts, buy_now_counts)
         logger.info(f"Updated overall_summary event totals for {brand_name} ({start_date}..{end_date})")
+        return True
 
     if cursor is not None:
-        _do(cursor, connection)
-        return
+        return _do(cursor, connection)
     try:
         with get_db_cursor(brand_index) as (c, conn):
-            _do(c, conn)
+            return _do(c, conn)
     except Exception as e:
         logger.error(f"Error updating overall_summary event totals for {brand_name}: {e}")
+        return False
 
 
 def sync_checkout_initiated_ci_events_sql(
@@ -524,31 +525,32 @@ def sync_checkout_initiated_ci_events_sql(
     brand_key: Optional[str] = None,
     cursor=None,
     connection=None,
-) -> None:
+) -> bool:
     if _brand_gate(brand_name, brand_key, "checkout-initiated ci_events sync") is None:
-        return
+        return True  # not a CI brand: nothing to roll up
     tz = aws_background.get_brand_timezone(brand_index)
 
-    def _do(c, conn) -> None:
+    def _do(c, conn) -> bool:
         try:
             results = _fetch_event_hourly_counts_from_sql(
                 c, start_date, end_date, "checkout_initiated", "ci_events", tz
             )
         except Exception as e:
             logger.error(f"Error fetching checkout-initiated events for {brand_name}: {e}")
-            return
+            return False
         _do_upsert_hourly_event_counts(
             results, c, conn, brand_name, start_date, end_date, "ci_events", "checkout-initiated ci_events"
         )
+        return True
 
     if cursor is not None:
-        _do(cursor, connection)
-        return
+        return _do(cursor, connection)
     try:
         with get_db_cursor(brand_index) as (c, conn):
-            _do(c, conn)
+            return _do(c, conn)
     except Exception as e:
         logger.error(f"Error updating checkout-initiated ci_events for {brand_name}: {e}")
+        return False
 
 
 def sync_buy_now_events_sql(
@@ -559,31 +561,32 @@ def sync_buy_now_events_sql(
     brand_key: Optional[str] = None,
     cursor=None,
     connection=None,
-) -> None:
+) -> bool:
     if _brand_gate(brand_name, brand_key, "buy-now events sync") is None:
-        return
+        return True  # not a CI brand: nothing to roll up
     tz = aws_background.get_brand_timezone(brand_index)
 
-    def _do(c, conn) -> None:
+    def _do(c, conn) -> bool:
         try:
             results = _fetch_event_hourly_counts_from_sql(
                 c, start_date, end_date, "buy_now", "buy_now_events", tz
             )
         except Exception as e:
             logger.error(f"Error fetching buy-now events for {brand_name}: {e}")
-            return
+            return False
         _do_upsert_hourly_event_counts(
             results, c, conn, brand_name, start_date, end_date, "buy_now_events", "buy-now events"
         )
+        return True
 
     if cursor is not None:
-        _do(cursor, connection)
-        return
+        return _do(cursor, connection)
     try:
         with get_db_cursor(brand_index) as (c, conn):
-            _do(c, conn)
+            return _do(c, conn)
     except Exception as e:
         logger.error(f"Error updating buy-now events for {brand_name}: {e}")
+        return False
 
 
 def sync_checkout_initiated_variant_events_sql(
@@ -594,32 +597,33 @@ def sync_checkout_initiated_variant_events_sql(
     brand_key: Optional[str] = None,
     cursor=None,
     connection=None,
-) -> None:
+) -> bool:
     if _brand_gate(brand_name, brand_key, "checkout-initiated variant events sync") is None:
-        return
+        return True  # not a CI brand: nothing to roll up
     tz = aws_background.get_brand_timezone(brand_index)
 
-    def _do(c, conn) -> None:
+    def _do(c, conn) -> bool:
         try:
             results = _fetch_event_variant_counts_from_sql(
                 c, start_date, end_date, "checkout_initiated", "checkout_initiated_count", tz
             )
         except Exception as e:
             logger.error(f"Error fetching checkout-initiated variant events for {brand_name}: {e}")
-            return
+            return False
         _do_upsert_variant_event_counts(
             results, c, conn, brand_name, start_date, end_date,
             "daily_ci_events_summary", "checkout_initiated_count", "checkout-initiated variant events",
         )
+        return True
 
     if cursor is not None:
-        _do(cursor, connection)
-        return
+        return _do(cursor, connection)
     try:
         with get_db_cursor(brand_index) as (c, conn):
-            _do(c, conn)
+            return _do(c, conn)
     except Exception as e:
         logger.error(f"Error updating checkout-initiated variant events for {brand_name}: {e}")
+        return False
 
 
 def sync_buy_now_variant_events_sql(
@@ -630,32 +634,33 @@ def sync_buy_now_variant_events_sql(
     brand_key: Optional[str] = None,
     cursor=None,
     connection=None,
-) -> None:
+) -> bool:
     if _brand_gate(brand_name, brand_key, "buy-now variant events sync") is None:
-        return
+        return True  # not a CI brand: nothing to roll up
     tz = aws_background.get_brand_timezone(brand_index)
 
-    def _do(c, conn) -> None:
+    def _do(c, conn) -> bool:
         try:
             results = _fetch_event_variant_counts_from_sql(
                 c, start_date, end_date, "buy_now", "buy_now_count", tz
             )
         except Exception as e:
             logger.error(f"Error fetching buy-now variant events for {brand_name}: {e}")
-            return
+            return False
         _do_upsert_variant_event_counts(
             results, c, conn, brand_name, start_date, end_date,
             "daily_buy_now_events_summary", "buy_now_count", "buy-now variant events",
         )
+        return True
 
     if cursor is not None:
-        _do(cursor, connection)
-        return
+        return _do(cursor, connection)
     try:
         with get_db_cursor(brand_index) as (c, conn):
-            _do(c, conn)
+            return _do(c, conn)
     except Exception as e:
         logger.error(f"Error updating buy-now variant events for {brand_name}: {e}")
+        return False
 
 
 def sync_variant_wise_events_summary_sql(
@@ -666,31 +671,32 @@ def sync_variant_wise_events_summary_sql(
     brand_key: Optional[str] = None,
     cursor=None,
     connection=None,
-) -> None:
+) -> bool:
     if _brand_gate(brand_name, brand_key, "variant-wise events summary sync") is None:
-        return
+        return True  # not a CI brand: nothing to roll up
     tz = aws_background.get_brand_timezone(brand_index)
 
-    def _do(c, conn) -> None:
+    def _do(c, conn) -> bool:
         try:
             aggregated, event_columns = _aggregate_variant_wise_event_counts_from_sql(
                 c, start_date, end_date, tz
             )
         except Exception as e:
             logger.error(f"Error fetching variant-wise events for {brand_name}: {e}")
-            return
+            return False
         _ensure_variant_wise_events_summary_table(c, conn)
         inserted = _upsert_variant_wise_events_summary(c, conn, start_date, end_date, aggregated, event_columns)
         logger.info(
             f"Updated variant-wise events summary for {brand_name} "
             f"({len(event_columns)} event type(s), {inserted} row(s), {start_date}..{end_date})"
         )
+        return True
 
     if cursor is not None:
-        _do(cursor, connection)
-        return
+        return _do(cursor, connection)
     try:
         with get_db_cursor(brand_index) as (c, conn):
-            _do(c, conn)
+            return _do(c, conn)
     except Exception as e:
         logger.error(f"Error updating variant-wise events summary for {brand_name}: {e}")
+        return False

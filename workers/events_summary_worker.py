@@ -457,6 +457,73 @@ _CI_BUY_NOW_SYNC_FN_NAMES = (
 )
 
 
+# Brands whose most recent days were queued for a rollup since this process started. It repairs days whose
+# rollup was lost before the pending list existed, or while the worker was down or restarting.
+_startup_reconciled: Set[int] = set()
+STARTUP_RECONCILE_DAYS = int(os.environ.get("MONGO_EVENTS_STARTUP_RECONCILE_DAYS", "2") or 0)
+
+
+def _contiguous_ranges(dates: Iterable[date]) -> List[Tuple[date, date]]:
+    """[d1, d2, d4] -> [(d1, d2), (d4, d4)]: a rollup window must not span days nothing asked for."""
+    ordered = sorted(set(dates))
+    ranges: List[Tuple[date, date]] = []
+    for d in ordered:
+        if ranges and d - ranges[-1][1] == timedelta(days=1):
+            ranges[-1] = (ranges[-1][0], d)
+        else:
+            ranges.append((d, d))
+    return ranges
+
+
+def _pending_rollup_dates(aws_background, brand_index: int, brand_name: str, cursor, connection) -> Set[date]:
+    """The dates that still need a rollup. A failure here is logged and gives an empty set (this cycle then
+    only rolls up what the ingest itself reported)."""
+    try:
+        if STARTUP_RECONCILE_DAYS > 0 and brand_index not in _startup_reconciled:
+            today = now_ist().date()
+            aws_background.mark_rollup_dates(
+                cursor, connection, [today - timedelta(days=i) for i in range(STARTUP_RECONCILE_DAYS)]
+            )
+            _startup_reconciled.add(brand_index)
+        return set(aws_background.get_pending_rollup_dates(cursor, connection))
+    except Exception as e:
+        logger.error("Could not read the pending CI rollup dates for %s: %s", brand_name, e)
+        return set()
+
+
+def _rollup_range(
+    aws_background, brand_index: int, brand_name: str, brand_key, cursor, connection, start_date: date, end_date: date
+) -> bool:
+    """Runs the five CI/buy-now rollups for one window. True only if every one of them committed; a rollup
+    that raises or reports failure is rolled back so its half-written state is never committed by the next."""
+    ok = True
+    # The five rollups all read the same checkout_initiated / buy_now rows of the same window;
+    # load them once instead of six separate scans of the day.
+    tz = aws_background.get_brand_timezone(brand_index)
+    with aws_background.cached_candidate_rows(cursor, start_date, end_date, tz):
+        for fn_name in _CI_BUY_NOW_SYNC_FN_NAMES:
+            try:
+                result = getattr(aws_background, fn_name)(
+                    brand_index=brand_index,
+                    brand_name=brand_name,
+                    start_date=start_date,
+                    end_date=end_date,
+                    brand_key=brand_key,
+                    cursor=cursor,
+                    connection=connection,
+                )
+            except Exception as e:
+                logger.error("Error running %s for %s: %s", fn_name, brand_name, e)
+                result = False
+            if result is False:
+                ok = False
+                try:
+                    connection.rollback()
+                except Exception:
+                    pass
+    return ok
+
+
 def run_incremental_events_job() -> None:
     """
     Every 15 minutes: incremental raw ingest (pipeline/mongo_events_raw.py -
@@ -503,33 +570,38 @@ def run_incremental_events_job() -> None:
                     connection=connection,
                 )
 
-                if not affected_dates:
+                # The ingest above can take minutes with this connection idle; an NLB may have dropped it.
+                aws_background.revive_connection(connection)
+
+                # Everything the ingest touched is already in the durable pending list (written before the
+                # Mongo documents were deleted), together with any date a previous cycle could not finish.
+                pending = _pending_rollup_dates(aws_background, brand_index, brand_name, cursor, connection)
+                dates = pending | {date.fromisoformat(d) for d in affected_dates}
+                if not dates:
                     continue
 
-                start_date = min(date.fromisoformat(d) for d in affected_dates)
-                end_date = max(date.fromisoformat(d) for d in affected_dates)
-                logger.info(
-                    "Recomputing CI/buy-now rollups for %s: %s..%s (%s affected date(s))",
-                    brand_name, start_date, end_date, len(affected_dates),
-                )
-
-                # The five rollups below all read the same checkout_initiated / buy_now rows of the
-                # same window; load them once instead of six separate scans of the day.
-                tz = aws_background.get_brand_timezone(brand_index)
-                with aws_background.cached_candidate_rows(cursor, start_date, end_date, tz):
-                    for fn_name in _CI_BUY_NOW_SYNC_FN_NAMES:
-                        try:
-                            getattr(aws_background, fn_name)(
-                                brand_index=brand_index,
-                                brand_name=brand_name,
-                                start_date=start_date,
-                                end_date=end_date,
-                                brand_key=brand_key,
-                                cursor=cursor,
-                                connection=connection,
+                # One window per run of consecutive dates, never min..max across a gap.
+                for start_date, end_date in _contiguous_ranges(dates):
+                    range_dates = {d for d in dates if start_date <= d <= end_date}
+                    logger.info(
+                        "Recomputing CI/buy-now rollups for %s: %s..%s (%s date(s))",
+                        brand_name, start_date, end_date, len(range_dates),
+                    )
+                    ok = _rollup_range(
+                        aws_background, brand_index, brand_name, brand_key, cursor, connection,
+                        start_date, end_date,
+                    )
+                    try:
+                        if ok:
+                            aws_background.clear_rollup_dates(cursor, connection, range_dates)
+                        else:
+                            aws_background.record_rollup_failure(cursor, connection, range_dates)
+                            logger.warning(
+                                "CI_ROLLUP_INCOMPLETE brand=%s %s..%s: kept in the pending list, retried next cycle",
+                                brand_name, start_date, end_date,
                             )
-                        except Exception as e:
-                            logger.error("Error running %s for %s: %s", fn_name, brand_name, e)
+                    except Exception as e:
+                        logger.error("Could not update the pending rollup dates for %s: %s", brand_name, e)
         except Exception as e:
             logger.error("Error in incremental events job for %s: %s", brand_name, e)
 

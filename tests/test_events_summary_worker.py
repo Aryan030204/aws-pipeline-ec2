@@ -307,7 +307,11 @@ class RawEventsPhaseTests(unittest.TestCase):
         for fn_name in self._SQL_FN_NAMES:
             setattr(fake, fn_name, mock.Mock())
         fake.cached_candidate_rows = mock.MagicMock()  # used as a context manager
+        fake.get_pending_rollup_dates.return_value = set()  # nothing left over from earlier cycles
         return fake
+
+    def setUp(self):
+        worker._startup_reconciled.clear()
 
     def test_master_failure_does_not_stop_incremental_job_and_is_still_raised(self):
         from unittest import mock
@@ -418,6 +422,139 @@ class RawEventsPhaseTests(unittest.TestCase):
             worker.run_incremental_events_job()
 
         self.assertEqual(fake.active_brand_indices, [1])
+
+
+class _RecordingConnection:
+    def __init__(self):
+        self.rollbacks = 0
+
+    def rollback(self):
+        self.rollbacks += 1
+
+
+class DurableRollupDatesTests(unittest.TestCase):
+    """The rollup no longer depends on the in-memory list of dates from one cycle: the dates live in a table,
+    are cleared only once their rollup committed, and anything left is retried."""
+
+    _SQL_FN_NAMES = RawEventsPhaseTests._SQL_FN_NAMES
+
+    def setUp(self):
+        worker._startup_reconciled.clear()
+
+    def _fake(self, affected=None, pending=None, connection="connection"):
+        from unittest import mock
+
+        fake = RawEventsPhaseTests()._fake_aws_background([1], affected_dates=affected if affected is not None else set())
+        fake.get_db_cursor = _FakeDbCursorCtx(connection=connection)
+        fake.get_pending_rollup_dates.return_value = set(pending or ())
+        return fake
+
+    def _run(self, fake):
+        from unittest import mock
+
+        with mock.patch.dict(sys.modules, {"aws_background": fake}):
+            worker.run_incremental_events_job()
+
+    def test_contiguous_ranges_never_span_a_gap(self):
+        d = date
+        self.assertEqual(
+            worker._contiguous_ranges([d(2026, 9, 26), d(2026, 9, 24), d(2026, 9, 25), d(2026, 9, 28)]),
+            [(d(2026, 9, 24), d(2026, 9, 26)), (d(2026, 9, 28), d(2026, 9, 28))],
+        )
+        self.assertEqual(worker._contiguous_ranges([]), [])
+
+    def test_a_date_left_over_from_an_earlier_cycle_is_rolled_up_even_with_no_new_events(self):
+        fake = self._fake(affected=set(), pending={date(2026, 9, 24)})
+        self._run(fake)
+
+        for fn_name in self._SQL_FN_NAMES:
+            kwargs = getattr(fake, fn_name).call_args.kwargs
+            self.assertEqual((kwargs["start_date"], kwargs["end_date"]), (date(2026, 9, 24), date(2026, 9, 24)))
+
+    def test_dates_with_a_gap_are_rolled_up_as_separate_windows(self):
+        fake = self._fake(affected={"2026-09-24"}, pending={date(2026, 9, 24), date(2026, 9, 28)})
+        self._run(fake)
+
+        windows = [(c.kwargs["start_date"], c.kwargs["end_date"])
+                   for c in fake.sync_checkout_initiated_ci_events_sql.call_args_list]
+        self.assertEqual(windows, [(date(2026, 9, 24), date(2026, 9, 24)), (date(2026, 9, 28), date(2026, 9, 28))])
+
+    def test_a_fully_successful_window_clears_its_dates(self):
+        fake = self._fake(affected={"2026-09-24", "2026-09-25"}, pending={date(2026, 9, 24), date(2026, 9, 25)})
+        self._run(fake)
+
+        fake.clear_rollup_dates.assert_called_once()
+        self.assertEqual(fake.clear_rollup_dates.call_args.args[2], {date(2026, 9, 24), date(2026, 9, 25)})
+        fake.record_rollup_failure.assert_not_called()
+
+    def test_a_rollup_that_raises_keeps_the_dates_and_rolls_back(self):
+        conn = _RecordingConnection()
+        fake = self._fake(affected={"2026-09-24"}, pending={date(2026, 9, 24)}, connection=conn)
+        fake.sync_checkout_initiated_ci_events_sql.side_effect = RuntimeError("1205 Lock wait timeout")
+        self._run(fake)
+
+        for fn_name in self._SQL_FN_NAMES:  # the others still ran
+            getattr(fake, fn_name).assert_called_once()
+        self.assertGreaterEqual(conn.rollbacks, 1)  # its half-written state is never committed by the next one
+        fake.clear_rollup_dates.assert_not_called()
+        fake.record_rollup_failure.assert_called_once()
+
+    def test_a_rollup_that_reports_failure_keeps_the_dates(self):
+        conn = _RecordingConnection()
+        fake = self._fake(affected={"2026-09-24"}, pending={date(2026, 9, 24)}, connection=conn)
+        fake.update_overall_summary_event_columns_sql.return_value = False  # e.g. its fetch failed
+        self._run(fake)
+
+        fake.clear_rollup_dates.assert_not_called()
+        fake.record_rollup_failure.assert_called_once()
+        self.assertEqual(conn.rollbacks, 1)
+
+    def test_one_failed_window_does_not_stop_the_next_one(self):
+        fake = self._fake(pending={date(2026, 9, 24), date(2026, 9, 28)})
+        fake.sync_checkout_initiated_ci_events_sql.side_effect = [RuntimeError("boom"), None]
+        self._run(fake)
+
+        self.assertEqual(fake.sync_checkout_initiated_ci_events_sql.call_count, 2)
+        fake.record_rollup_failure.assert_called_once()
+        fake.clear_rollup_dates.assert_called_once()
+        self.assertEqual(fake.clear_rollup_dates.call_args.args[2], {date(2026, 9, 28)})
+
+    def test_the_connection_is_revived_after_the_slow_ingest_and_before_the_rollups(self):
+        fake = self._fake(affected={"2026-09-24"}, pending={date(2026, 9, 24)})
+        order = []
+        fake.sync_mongo_events_raw_for_brand.side_effect = lambda **kw: order.append("ingest") or {"2026-09-24"}
+        fake.revive_connection.side_effect = lambda c: order.append("revive")
+        fake.sync_checkout_initiated_ci_events_sql.side_effect = lambda **kw: order.append("rollup")
+        self._run(fake)
+
+        self.assertEqual(order[:3], ["ingest", "revive", "rollup"])
+
+    def test_first_cycle_queues_the_last_days_once_per_brand(self):
+        from unittest import mock
+
+        fake = self._fake()
+        with mock.patch.object(worker, "now_ist", return_value=datetime(2026, 9, 26, 10, 0, tzinfo=worker.IST)), \
+             mock.patch.object(worker, "STARTUP_RECONCILE_DAYS", 2):
+            self._run(fake)
+            self._run(fake)
+
+        fake.mark_rollup_dates.assert_called_once()
+        self.assertEqual(sorted(fake.mark_rollup_dates.call_args.args[2]), [date(2026, 9, 25), date(2026, 9, 26)])
+
+    def test_startup_reconcile_can_be_switched_off(self):
+        from unittest import mock
+
+        fake = self._fake()
+        with mock.patch.object(worker, "STARTUP_RECONCILE_DAYS", 0):
+            self._run(fake)
+        fake.mark_rollup_dates.assert_not_called()
+
+    def test_an_unreadable_pending_list_falls_back_to_the_ingested_dates(self):
+        fake = self._fake(affected={"2026-09-24"})
+        fake.get_pending_rollup_dates.side_effect = RuntimeError("table locked")
+        self._run(fake)
+
+        fake.sync_checkout_initiated_ci_events_sql.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -251,6 +251,95 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class RollupSuccessSignalTests(unittest.TestCase):
+    """The events worker keeps a date in its pending list unless every rollup says it committed, so each
+    sync_*_sql returns True (done / nothing to do) or False (failed) instead of None."""
+
+    D = date(2026, 8, 17)
+
+    def _patches(self, **extra):
+        from unittest import mock
+
+        patches = [
+            mock.patch.object(mes, "_brand_gate", return_value="shop"),
+            mock.patch.object(mes.aws_background, "get_brand_timezone", return_value=IST),
+        ]
+        patches += [mock.patch.object(mes, name, value) for name, value in extra.items()]
+        return patches
+
+    def _call(self, fn, **extra):
+        from contextlib import ExitStack
+
+        with ExitStack() as stack:
+            for p in self._patches(**extra):
+                stack.enter_context(p)
+            return fn(1, "AJMAL", self.D, self.D, cursor=_FakeCursor([]), connection=_DummyConnection())
+
+    def test_a_brand_that_is_not_enabled_counts_as_done(self):
+        self.assertIs(
+            mes.sync_checkout_initiated_ci_events_sql(1, "NotCiBrand", self.D, self.D, cursor=_FakeCursor([]),
+                                                      connection=_DummyConnection()),
+            True,
+        )
+
+    def test_success_returns_true(self):
+        from unittest import mock
+
+        ok = self._call(
+            mes.sync_checkout_initiated_ci_events_sql,
+            _fetch_event_hourly_counts_from_sql=mock.Mock(return_value=[]),
+            _do_upsert_hourly_event_counts=mock.Mock(),
+        )
+        self.assertIs(ok, True)
+
+    def test_a_failed_read_returns_false_and_writes_nothing(self):
+        from unittest import mock
+
+        upsert = mock.Mock()
+        ok = self._call(
+            mes.sync_buy_now_events_sql,
+            _fetch_event_hourly_counts_from_sql=mock.Mock(side_effect=RuntimeError("lost connection")),
+            _do_upsert_hourly_event_counts=upsert,
+        )
+        self.assertIs(ok, False)
+        upsert.assert_not_called()
+
+    def test_a_failed_overall_summary_read_returns_false(self):
+        from unittest import mock
+
+        ok = self._call(
+            mes.update_overall_summary_event_columns_sql,
+            _fetch_daily_unique_pair_event_counts_from_sql=mock.Mock(side_effect=RuntimeError("boom")),
+        )
+        self.assertIs(ok, False)
+
+    def test_a_failed_write_still_raises_when_the_caller_owns_the_connection(self):
+        from unittest import mock
+
+        with self.assertRaises(RuntimeError):
+            self._call(
+                mes.sync_checkout_initiated_ci_events_sql,
+                _fetch_event_hourly_counts_from_sql=mock.Mock(return_value=[]),
+                _do_upsert_hourly_event_counts=mock.Mock(side_effect=RuntimeError("1205")),
+            )
+
+    def test_a_failed_write_returns_false_when_the_function_owns_the_connection(self):
+        from contextlib import ExitStack
+        from unittest import mock
+
+        ctx = mock.MagicMock()
+        ctx.__enter__.return_value = (_FakeCursor([]), _DummyConnection())
+        with ExitStack() as stack:
+            for p in self._patches(
+                _fetch_event_hourly_counts_from_sql=mock.Mock(return_value=[]),
+                _do_upsert_hourly_event_counts=mock.Mock(side_effect=RuntimeError("1205")),
+                get_db_cursor=mock.Mock(return_value=ctx),
+            ):
+                stack.enter_context(p)
+            ok = mes.sync_checkout_initiated_ci_events_sql(1, "AJMAL", self.D, self.D)
+        self.assertIs(ok, False)
+
+
 class _ChunkedCursor:
     """Like a mysql cursor that supports fetchmany; records how it was read."""
 

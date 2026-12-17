@@ -146,6 +146,18 @@ def _normalize_variant_ids(variant_val: Any) -> List[str]:
     return sorted(set(variant_ids))
 
 
+def _rollback_quietly(connection) -> None:
+    """Undo a half-written rollup. The events worker keeps ONE connection per brand and runs several rollups
+    on it, so a failed one must not leave its uncommitted writes (e.g. zeroed counts) for the next rollup's
+    commit to publish."""
+    try:
+        rollback = getattr(connection, "rollback", None)
+        if callable(rollback):
+            rollback()
+    except Exception:
+        pass
+
+
 def _upsert_overall_summary_event_totals(
     cursor,
     connection,
@@ -160,23 +172,27 @@ def _upsert_overall_summary_event_totals(
         all_dates.append(current)
         current += timedelta(days=1)
 
-    for bucket_date in all_dates:
-        cursor.execute(
-            """
-            INSERT INTO overall_summary (date, ci_events, buy_now_events)
-            VALUES (%s, %s, %s)
-            ON DUPLICATE KEY UPDATE
-                ci_events = VALUES(ci_events),
-                buy_now_events = VALUES(buy_now_events)
-            """,
-            (
-                bucket_date,
-                int(ci_counts.get(bucket_date, 0)),
-                int(buy_now_counts.get(bucket_date, 0)),
-            ),
-        )
+    try:
+        for bucket_date in all_dates:
+            cursor.execute(
+                """
+                INSERT INTO overall_summary (date, ci_events, buy_now_events)
+                VALUES (%s, %s, %s)
+                ON DUPLICATE KEY UPDATE
+                    ci_events = VALUES(ci_events),
+                    buy_now_events = VALUES(buy_now_events)
+                """,
+                (
+                    bucket_date,
+                    int(ci_counts.get(bucket_date, 0)),
+                    int(buy_now_counts.get(bucket_date, 0)),
+                ),
+            )
 
-    connection.commit()
+        connection.commit()
+    except Exception:
+        _rollback_quietly(connection)
+        raise
 
 
 def _do_upsert_hourly_event_counts(
@@ -189,30 +205,53 @@ def _do_upsert_hourly_event_counts(
     column_name: str,
     success_label: str,
 ):
-    cursor.execute(
-        f"""
-        UPDATE hourly_sessions_summary_shopify
-        SET {column_name} = 0
-        WHERE date BETWEEN %s AND %s
-        """,
-        (start_date, end_date),
-    )
+    """Writes the recomputed hourly counts for [start_date, end_date] in ONE transaction.
 
-    for row in results:
+    Only hours that now have a count are written, and only hours that still hold a stale non-zero count but
+    no longer have any are set to 0. (It used to zero the whole range first and then re-insert, so a failure
+    half way - once committed by whatever ran next on the connection - left the dashboard showing 0.) Any
+    error rolls the whole thing back and is re-raised, so the previous numbers stay and the caller retries.
+    """
+    try:
         cursor.execute(
             f"""
-            INSERT INTO hourly_sessions_summary_shopify (date, hour, {column_name})
-            VALUES (%s, %s, %s)
-            ON DUPLICATE KEY UPDATE
-                {column_name} = VALUES({column_name})
+            SELECT date, hour FROM hourly_sessions_summary_shopify
+            WHERE date BETWEEN %s AND %s AND COALESCE({column_name}, 0) <> 0
             """,
-            (row["date"], row["hour"], row[column_name]),
+            (start_date, end_date),
         )
+        fresh = {(row["date"], int(row["hour"])) for row in results}
+        stale = []
+        for row in cursor.fetchall() or []:
+            bucket = (row["date"], row["hour"]) if isinstance(row, dict) else (row[0], row[1])
+            bucket = (bucket[0].date() if isinstance(bucket[0], datetime) else bucket[0], int(bucket[1]))
+            if bucket not in fresh:
+                stale.append(bucket)
 
-    connection.commit()
+        for bucket_date, bucket_hour in stale:
+            cursor.execute(
+                f"UPDATE hourly_sessions_summary_shopify SET {column_name} = 0 WHERE date = %s AND hour = %s",
+                (bucket_date, bucket_hour),
+            )
+
+        for row in results:
+            cursor.execute(
+                f"""
+                INSERT INTO hourly_sessions_summary_shopify (date, hour, {column_name})
+                VALUES (%s, %s, %s)
+                ON DUPLICATE KEY UPDATE
+                    {column_name} = VALUES({column_name})
+                """,
+                (row["date"], row["hour"], row[column_name]),
+            )
+
+        connection.commit()
+    except Exception:
+        _rollback_quietly(connection)
+        raise
     logger.info(
         f"Updated {success_label} for {brand_name} "
-        f"({len(results)} hour buckets, {start_date}..{end_date})"
+        f"({len(results)} hour buckets, {len(stale)} cleared, {start_date}..{end_date})"
     )
 
 
@@ -227,26 +266,30 @@ def _do_upsert_variant_event_counts(
     column_name: str,
     success_label: str,
 ):
-    cursor.execute(
-        f"""
-        DELETE FROM {table_name}
-        WHERE date BETWEEN %s AND %s
-        """,
-        (start_date, end_date),
-    )
-
-    for row in results:
+    try:
         cursor.execute(
             f"""
-            INSERT INTO {table_name} (date, variant_id, {column_name})
-            VALUES (%s, %s, %s)
-            ON DUPLICATE KEY UPDATE
-                {column_name} = VALUES({column_name})
+            DELETE FROM {table_name}
+            WHERE date BETWEEN %s AND %s
             """,
-            (row["date"], row["variant_id"], row[column_name]),
+            (start_date, end_date),
         )
 
-    connection.commit()
+        for row in results:
+            cursor.execute(
+                f"""
+                INSERT INTO {table_name} (date, variant_id, {column_name})
+                VALUES (%s, %s, %s)
+                ON DUPLICATE KEY UPDATE
+                    {column_name} = VALUES({column_name})
+                """,
+                (row["date"], row["variant_id"], row[column_name]),
+            )
+
+        connection.commit()
+    except Exception:
+        _rollback_quietly(connection)
+        raise
     logger.info(
         f"Updated {success_label} for {brand_name} "
         f"({len(results)} variant-date rows, {start_date}..{end_date})"
@@ -323,12 +366,6 @@ def _upsert_variant_wise_events_summary(
 
     _ensure_variant_wise_event_columns(cursor, connection, event_columns)
 
-    cursor.execute(
-        f"DELETE FROM {_quote_identifier(VARIANT_WISE_EVENTS_TABLE)} "
-        f"WHERE `date` BETWEEN %s AND %s",
-        (start_date, end_date),
-    )
-
     sorted_columns = sorted(event_columns)
     quoted_columns = ", ".join(_quote_identifier(c) for c in sorted_columns)
     placeholders = ", ".join(["%s"] * (2 + len(sorted_columns)))
@@ -346,7 +383,16 @@ def _upsert_variant_wise_events_summary(
         (bucket_date, variant_id, *[counts.get(c, 0) for c in sorted_columns])
         for (bucket_date, variant_id), counts in sorted(aggregated.items())
     ]
-    if rows:
-        cursor.executemany(sql, rows)
-    connection.commit()
+    try:
+        cursor.execute(
+            f"DELETE FROM {_quote_identifier(VARIANT_WISE_EVENTS_TABLE)} "
+            f"WHERE `date` BETWEEN %s AND %s",
+            (start_date, end_date),
+        )
+        if rows:
+            cursor.executemany(sql, rows)
+        connection.commit()
+    except Exception:
+        _rollback_quietly(connection)
+        raise
     return len(rows)

@@ -250,6 +250,7 @@ from pipeline.db import (
     _open_mysql_connection_once,
     get_db_connection,
     get_db_cursor,
+    revive_connection,
     get_last_fetch_timestamp,
     update_last_fetch_timestamp,
     ensure_pipeline_metadata_table,
@@ -370,6 +371,10 @@ from pipeline.mongo_events_sql import (
 )
 from pipeline.mongo_events_raw import (
     sync_mongo_events_raw_for_brand,
+    mark_rollup_dates,
+    get_pending_rollup_dates,
+    clear_rollup_dates,
+    record_rollup_failure,
 )
 from pipeline.checkout_login_status import (
     sync_daily_checkout_login_status,

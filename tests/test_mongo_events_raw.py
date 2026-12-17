@@ -941,5 +941,93 @@ class BuildIndexesTests(unittest.TestCase):
         self.assertEqual(calls, [(8, "SHYLENEW"), (9, "AJMAL")])
 
 
+class PendingRollupDatesTests(unittest.TestCase):
+    D1, D2 = date(2026, 12, 16), date(2026, 12, 17)
+
+    def test_mark_creates_the_table_upserts_each_date_and_commits(self):
+        cursor, conn = FakeCursor(), FakeConnection()
+        raw.mark_rollup_dates(cursor, conn, [self.D2, self.D1, self.D2])
+        self.assertTrue(cursor.executed[0].lstrip().startswith("CREATE TABLE IF NOT EXISTS `ci_rollup_pending_dates`"))
+        inserts = [s for s in cursor.executed if s.startswith("INSERT INTO `ci_rollup_pending_dates`")]
+        self.assertEqual(len(inserts), 2)  # de-duplicated
+        self.assertTrue(all("ON DUPLICATE KEY UPDATE `attempts` = 0" in s for s in inserts))
+        self.assertGreaterEqual(conn.commit_count, 2)
+
+    def test_marking_nothing_touches_nothing(self):
+        cursor = FakeCursor()
+        raw.mark_rollup_dates(cursor, FakeConnection(), [])
+        self.assertEqual(cursor.executed, [])
+
+    def test_get_returns_dates_below_the_attempt_cap(self):
+        from datetime import datetime as dt
+
+        class Cur(FakeCursor):
+            def execute(self, sql, params=None):
+                super().execute(sql, params)
+                if sql.startswith("SELECT"):
+                    self.params = params
+                    self._result = [{"rollup_date": date(2026, 12, 16)}, {"rollup_date": dt(2026, 12, 18)}]
+
+        cursor = Cur()
+        self.assertEqual(raw.get_pending_rollup_dates(cursor, FakeConnection()), {self.D1, date(2026, 12, 18)})
+        self.assertEqual(cursor.params, (raw.ROLLUP_PENDING_MAX_ATTEMPTS,))
+
+    def test_clear_and_failure_target_only_the_given_dates(self):
+        cursor, conn = FakeCursor(), FakeConnection()
+        raw.clear_rollup_dates(cursor, conn, {self.D1, self.D2})
+        raw.record_rollup_failure(cursor, conn, {self.D1})
+        delete, update = cursor.executed
+        self.assertTrue(delete.startswith("DELETE FROM `ci_rollup_pending_dates` WHERE `rollup_date` IN (%s, %s)"))
+        self.assertTrue(update.startswith("UPDATE `ci_rollup_pending_dates` SET `attempts` = `attempts` + 1"))
+        self.assertEqual(conn.commit_count, 2)
+        raw.clear_rollup_dates(cursor, conn, set())  # nothing to do
+        self.assertEqual(len(cursor.executed), 2)
+
+
+class MarkBeforeDeleteTests(unittest.TestCase):
+    """The pending list is written BEFORE the Mongo documents are deleted and the watermark moves."""
+
+    CI_DOC = dict(SAMPLE_DOC, event_id="ci-1", event_type="checkout_initiated",
+                  createdAt=datetime(2026, 9, 24, 3, 0, tzinfo=timezone.utc))
+    OTHER_DOC = dict(SAMPLE_DOC, event_id="o-1", event_type="TAB_Click")
+
+    def _live(self, docs, mark_error=None):
+        events = []
+
+        def fake_mark(cursor, connection, dates):
+            events.append(("mark", set(dates)))
+            if mark_error:
+                raise mark_error
+
+        def fake_delete(collection, ids):
+            events.append(("delete", list(ids)))
+            return len(ids)
+
+        with mock.patch.object(raw, "mark_rollup_dates", side_effect=fake_mark), \
+             mock.patch.object(raw, "_delete_ingested_documents", side_effect=fake_delete):
+            result = _sync(docs, explicit_window=False)
+        return events, result
+
+    def test_rollup_dates_are_marked_before_the_documents_are_deleted(self):
+        events, _ = self._live([dict(self.CI_DOC)])
+        self.assertEqual([e[0] for e in events], ["mark", "delete"])
+        self.assertEqual(events[0][1], {date(2026, 9, 24)})
+
+    def test_batches_with_no_rollup_events_mark_nothing(self):
+        events, _ = self._live([dict(self.OTHER_DOC)])
+        self.assertEqual([e[0] for e in events], ["delete"])
+
+    def test_a_failed_mark_keeps_the_documents_and_the_watermark(self):
+        events, result = self._live([dict(self.CI_DOC)], mark_error=RuntimeError("db down"))
+        self.assertEqual([e[0] for e in events], ["mark"])  # never deleted
+        update_wm = result[5]
+        update_wm.assert_not_called()  # so the next cycle reads the batch again
+
+    def test_a_backfill_window_does_not_touch_the_pending_list(self):
+        with mock.patch.object(raw, "mark_rollup_dates") as mark:
+            _sync([dict(self.CI_DOC)], explicit_window=True)
+        mark.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
